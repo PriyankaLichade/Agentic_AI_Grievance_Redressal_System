@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+node_modules/
+.next/
+*.log
+*.wav
+*.webm
+*.mp3
+*.zip

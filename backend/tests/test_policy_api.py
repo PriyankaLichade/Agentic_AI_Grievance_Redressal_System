@@ -1,0 +1,110 @@
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.db.models import AuditLog, Base, Category, Department, Grievance
+from app.main import app, get_db
+
+
+def test_policy_evaluate_is_a_dry_run_and_uses_database_category():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    app.state.database_engine = engine
+    test_sessions = sessionmaker(engine)
+    with test_sessions() as session:
+        session.add(Department(
+            department_id="DEPT-X",
+            department_name="Invented Office",
+            data={},
+        ))
+        session.add(Category(
+            category_id="CAT-X",
+            category="Invented Category",
+            subcategory="Invented Subcategory",
+            department_id="DEPT-X",
+            default_assignee="Invented Officer",
+            sla_days=3,
+            sensitive=False,
+            identity_hiding=False,
+            default_priority="NORMAL",
+            auto_resolution_allowed=True,
+        ))
+        session.commit()
+
+    def override_get_db():
+        with test_sessions() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/policy/evaluate",
+                json={
+                    "category_id": "CAT-X",
+                    "confidence": 0.9,
+                    "complaint_text": "A routine invented complaint.",
+                },
+            )
+        assert response.status_code == 200
+        assert response.json()["decision"] == "AUTO_PATH"
+        assert response.json()["ai_can_close"] is False
+        assert response.json()["department_id"] == "DEPT-X"
+
+        with test_sessions() as session:
+            assert session.scalar(select(func.count()).select_from(Grievance)) == 0
+            audit = session.scalar(select(AuditLog))
+            assert audit is not None
+            assert audit.actor == "AI_SYSTEM"
+            assert audit.action == "POLICY_EVALUATED"
+            assert audit.model == "rules"
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        del app.state.database_engine
+        engine.dispose()
+
+
+def test_policy_endpoint_screens_complaint_and_rejects_invalid_confidence():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    app.state.database_engine = engine
+    test_sessions = sessionmaker(engine)
+
+    def override_get_db():
+        with test_sessions() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/policy/evaluate",
+                json={
+                    "category_id": "UNKNOWN",
+                    "confidence": "not-a-number",
+                    "complaint_text": "I am in danger.",
+                },
+            )
+        assert response.status_code == 200
+        result = response.json()
+        assert result["decision"] == "HUMAN_REVIEW"
+        assert result["urgent_alert"] is True
+        assert "CONFIDENCE_INVALID" in result["matched_rules"]
+        with test_sessions() as session:
+            audit = session.scalar(select(AuditLog))
+            assert audit is not None
+            assert audit.confidence is None
+            assert session.scalar(select(func.count()).select_from(Grievance)) == 0
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        del app.state.database_engine
+        engine.dispose()
