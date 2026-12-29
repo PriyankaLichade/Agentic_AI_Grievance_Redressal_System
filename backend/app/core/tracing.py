@@ -11,16 +11,21 @@ logger = logging.getLogger(__name__)
 os.environ["LANGFUSE_OBSERVE_DECORATOR_IO_CAPTURE_ENABLED"] = "false"
 
 _STAGE_HANDOFFS = {
-    "Intake": "Case Memory",
+    "Intake": "Verification",
+    "Verification": "Retrieval",
+    "Retrieval": "Grouping",
+    "Grouping": "Policy",
     "Case Memory": "Policy",
     "Policy": "Decision",
     "Decision": "Action",
-    "Action": "COMPLETE",
+    "Action": "Prediction",
+    "Prediction": "COMPLETE",
 }
 _SAFE_REASONS = {
     "IMMEDIATE_DANGER": "Immediate danger signal requires human review.",
     "SENSITIVE_MATTER": "Sensitive matter requires human review.",
     "SAFETY_SIGNAL": "Safety signal requires human review.",
+    "VERIFICATION_REVIEW": "Complaint verification checks require human review.",
     "POLICY_GATE": "Category or confidence requires human review.",
     "OFFICER_ROUTE": "Category requires officer handling.",
     "AUTO_PATH": "Eligible for automated routing; closure remains disabled.",
@@ -29,6 +34,7 @@ _SAFE_REASONS = {
     "ACTION_COMPLETED": "Configured actions completed.",
     "ACTION_FAILED": "A configured action failed.",
     "ACTION_SKIPPED": "No action was available for this case.",
+    "ACTION_PENDING_APPROVAL": "Routing is waiting for authorized human approval.",
 }
 _ERROR_CODES = {
     "LLM_UNAVAILABLE",
@@ -36,6 +42,7 @@ _ERROR_CODES = {
     "OUTBOUND_ERROR",
     "OUTBOUND_TIMEOUT",
     "EMBEDDING_UNAVAILABLE",
+    "CASE_MEMORY_UNAVAILABLE",
     "LANGFUSE_UNAVAILABLE",
 }
 _DECISIONS = {"AUTO_PATH", "ROUTE_TO_OFFICER", "HUMAN_REVIEW"}
@@ -45,6 +52,19 @@ _DUPLICATE_STATUSES = {
     "SUGGESTED",
     "NEW_INCIDENT",
     "EXCLUDED_SENSITIVE",
+}
+_VERIFICATION_STATUSES = {"VERIFIED", "NEEDS_INFORMATION", "HUMAN_REVIEW"}
+_VERIFICATION_REASONS = {
+    "SAFETY_SIGNAL",
+    "PRIVACY_IDENTIFIER_PRESENT",
+    "ATTACHMENT_REVIEW_REQUIRED",
+    "REQUIRED_INFORMATION_MISSING",
+    "UNDERSTANDING_CONFIDENCE_LOW",
+}
+_RETRIEVAL_CODES = {
+    "ROUTE_TO_DEPARTMENT",
+    "SLA_REFERENCE",
+    "PAST_RESOLUTION",
 }
 _ACTION_CODES = {
     "CASE_ASSIGNED",
@@ -76,11 +96,16 @@ _POLICY_RULE_CODES = {
     "CONFIDENCE_MISSING",
     "CONFIDENCE_INVALID",
     "CONFIDENCE_BELOW_THRESHOLD",
+    "VERIFICATION_REVIEW",
     "CRITICAL_PRIORITY",
     "AUTO_RESOLUTION_DISABLED",
 }
 _STAGE_STATUSES = {
     "Intake": {"COMPLETED", "LLM_FAILED"},
+    "Verification": _VERIFICATION_STATUSES,
+    "Retrieval": {"RETRIEVED", "NO_RESULTS", "PARTIAL"},
+    "Grouping": _DUPLICATE_STATUSES,
+    "Prediction": {"ON_TRACK", "AT_RISK", "BREACHED", "UNKNOWN"},
     "Case Memory": {
         "GROUPED",
         "OFFICER_REVIEW",
@@ -92,7 +117,14 @@ _STAGE_STATUSES = {
     },
     "Policy": {"COMPLETED"},
     "Decision": {"AUTO_PATH", "ROUTE_TO_OFFICER", "HUMAN_REVIEW"},
-    "Action": {"COMPLETED", "FAILED", "SKIPPED_SENSITIVE", "ESCALATED"},
+    "Action": {
+        "COMPLETED",
+        "FAILED",
+        "SKIPPED",
+        "SKIPPED_SENSITIVE",
+        "ESCALATED",
+        "PENDING_APPROVAL",
+    },
 }
 _LANGUAGES = {"english", "hindi", "marathi", "romanised"}
 _CODE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}\Z")
@@ -183,7 +215,37 @@ def _safe_stage_metadata(
         if isinstance(attempts, int) and not isinstance(attempts, bool):
             metadata["attempts"] = max(0, min(attempts, 100))
 
-    elif name == "Case Memory":
+    elif name == "Verification":
+        metadata["human_review_required"] = bool(values.get("human_review_required"))
+        evidence_status = values.get("evidence_status")
+        if evidence_status in {"NOT_PROVIDED", "METADATA_ONLY", "METADATA_INVALID"}:
+            metadata["evidence_status"] = evidence_status
+        reasons = values.get("reason_codes")
+        if isinstance(reasons, (list, tuple)):
+            metadata["reason_codes"] = [
+                reason for reason in reasons
+                if isinstance(reason, str) and reason in _VERIFICATION_REASONS
+            ][:16]
+        confidence = values.get("confidence")
+        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+            if 0 <= confidence <= 1:
+                metadata["confidence"] = round(float(confidence), 4)
+
+    elif name == "Retrieval":
+        matching_mode = values.get("matching_mode")
+        if matching_mode in {"E5_EMBEDDING", "LEXICAL_FALLBACK", "POLICY_ONLY"}:
+            metadata["matching_mode"] = matching_mode
+        source_count = values.get("source_count")
+        if isinstance(source_count, int) and not isinstance(source_count, bool):
+            metadata["source_count"] = max(0, min(source_count, 100))
+        codes = values.get("recommendation_codes")
+        if isinstance(codes, (list, tuple)):
+            metadata["recommendation_codes"] = [
+                code for code in codes
+                if isinstance(code, str) and code in _RETRIEVAL_CODES
+            ][:16]
+
+    elif name in {"Case Memory", "Grouping"}:
         duplicate_status = values.get("duplicate_status")
         if isinstance(duplicate_status, str) and duplicate_status in _DUPLICATE_STATUSES:
             metadata["duplicate_status"] = duplicate_status
@@ -252,6 +314,24 @@ def _safe_stage_metadata(
         if reason_code:
             metadata["reason_code"] = reason_code
             metadata["safe_reason"] = _SAFE_REASONS[reason_code]
+
+    elif name == "Prediction":
+        baseline_source = values.get("baseline_source")
+        if baseline_source in {"HISTORICAL_P80", "CATEGORY_SLA", "NO_DATA"}:
+            metadata["baseline_source"] = baseline_source
+        sample_size = values.get("historical_sample_size")
+        if isinstance(sample_size, int) and not isinstance(sample_size, bool):
+            metadata["historical_sample_size"] = max(0, min(sample_size, 100000))
+        sufficiency = values.get("data_sufficiency")
+        if sufficiency in {"NO_HISTORY", "LIMITED", "HISTORICAL_SAMPLE"}:
+            metadata["data_sufficiency"] = sufficiency
+        metadata["escalation_recommended"] = bool(
+            values.get("escalation_recommended")
+        )
+        expected_days = values.get("expected_days")
+        if isinstance(expected_days, (int, float)) and not isinstance(expected_days, bool):
+            if 0 <= expected_days <= 3650:
+                metadata["expected_days"] = round(float(expected_days), 2)
 
     return metadata
 

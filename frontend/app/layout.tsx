@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "District Grievance Support",
-  description: "Prepare and securely track a district grievance.",
+  title: "AI_Redressable_Intelligence_System",
+  description: "Submit and track public grievances with transparent officer review.",
 };
 
 export default function RootLayout({

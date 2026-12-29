@@ -44,6 +44,36 @@ export type ConfirmResponse = {
   already_confirmed: boolean;
 };
 
+export type CitizenUser = {
+  id: number;
+  email: string;
+  display_name: string;
+  role: "citizen";
+};
+
+export type CitizenSession = {
+  access_token: string;
+  token_type: "bearer";
+  expires_at: string;
+  user: CitizenUser;
+};
+
+export type CitizenComplaint = {
+  id: number;
+  reference_no: string;
+  title: string;
+  summary: string;
+  category_id: string | null;
+  status: string;
+  department_id: string | null;
+  department_name: string | null;
+  priority: string | null;
+  due_at: string | null;
+  location: { value?: string | null; verified?: boolean } | null;
+  created_at: string;
+  timeline: Array<{ action: string; timestamp: string }>;
+};
+
 export type TicketStatus = {
   reference_no: string;
   status: string;
@@ -79,6 +109,16 @@ export type OfficerCase = {
   sla_expected_days: number | null;
   status: string;
   sensitive: boolean;
+};
+
+export type ActionApproval = {
+  reference_no: string;
+  category_id: string | null;
+  department_id: string | null;
+  sensitive: boolean;
+  status: "PENDING";
+  reason: string;
+  requested_at: string;
 };
 
 export type OfficerCaseDetail = {
@@ -221,11 +261,27 @@ async function request<T>(
 }
 
 export const api = {
-  startDraft: (text: string, language: string) =>
+  registerCitizen: (email: string, password: string, displayName: string) =>
+    request<CitizenUser>("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ email, password, display_name: displayName }),
+    }),
+  loginCitizen: (email: string, password: string) =>
+    request<CitizenSession>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    }),
+  citizenMe: (token: string) =>
+    request<CitizenUser>("/api/auth/me", { method: "GET" }, token),
+  logoutCitizen: (token: string) =>
+    request<{ status: string }>("/api/auth/logout", { method: "POST" }, token),
+  myComplaints: (token: string) =>
+    request<CitizenComplaint[]>("/api/complaints", { method: "GET" }, token),
+  startDraft: (text: string, language: string, citizenToken?: string) =>
     request<StartDraftResponse>("/intake/drafts", {
       method: "POST",
       body: JSON.stringify({ text, language }),
-    }),
+    }, citizenToken),
   reply: (draftId: string, token: string, text: string) =>
     request<{ draft: Draft }>(
       `/intake/drafts/${encodeURIComponent(draftId)}/reply`,
@@ -277,6 +333,23 @@ export const api = {
     request<{ status: string }>("/officer/auth/logout", { method: "POST" }, token),
   officerCases: (token: string) =>
     request<OfficerCase[]>("/officer/cases", { method: "GET" }, token),
+  officerApprovals: (token: string) =>
+    request<ActionApproval[]>("/officer/approvals", { method: "GET" }, token),
+  resolveApproval: (
+    referenceNo: string,
+    token: string,
+    decision: "APPROVE" | "REJECT",
+    assignee?: string,
+    reason?: string,
+  ) =>
+    request<{ reference_no: string; status: string; action_state: string | null }>(
+      `/officer/approvals/${encodeURIComponent(referenceNo)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision, assignee, reason }),
+      },
+      token,
+    ),
   officerCase: (referenceNo: string, token: string) =>
     request<OfficerCaseDetail>(
       `/officer/cases/${encodeURIComponent(referenceNo)}`,

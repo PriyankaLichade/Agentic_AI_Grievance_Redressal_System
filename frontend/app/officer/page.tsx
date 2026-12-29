@@ -5,6 +5,7 @@ import { FormEvent, useEffect, useState } from "react";
 
 import {
   api,
+  ActionApproval,
   CaseMemoryMatch,
   OfficerCase,
   OfficerCaseDetail,
@@ -18,6 +19,8 @@ const SESSION_KEY = "district-grievance-officer";
 export default function OfficerPage() {
   const [session, setSession] = useState<OfficerSession | null>(null);
   const [cases, setCases] = useState<OfficerCase[]>([]);
+  const [approvals, setApprovals] = useState<ActionApproval[]>([]);
+  const [approvalAssignees, setApprovalAssignees] = useState<Record<string, string>>({});
   const [slaAlerts, setSlaAlerts] = useState<SlaAlert[]>([]);
   const [recurrenceSignals, setRecurrenceSignals] = useState<RecurrenceSignal[]>([]);
   const [testClockEnabled, setTestClockEnabled] = useState(false);
@@ -46,7 +49,7 @@ export default function OfficerPage() {
       const restored = JSON.parse(saved) as OfficerSession;
       setSession(restored);
       void refreshQueue(restored.access_token, restored.role);
-      void refreshOperations(restored.access_token);
+      void refreshOperations(restored.access_token, restored.role);
     } catch {
       sessionStorage.removeItem(SESSION_KEY);
       setError("The saved officer session was invalid. Please sign in again.");
@@ -77,12 +80,16 @@ export default function OfficerPage() {
     }
   }
 
-  async function refreshOperations(token: string) {
+  async function refreshOperations(
+    token: string,
+    role: OfficerSession["role"] = session?.role ?? "officer",
+  ) {
     try {
-      const [clock, sla, recurrence] = await Promise.all([
+      const [clock, sla, recurrence, pendingApprovals] = await Promise.all([
         api.slaClock(token),
         api.slaAlerts(token),
         api.recurrenceSignals(token),
+        role === "supervisor" ? api.officerApprovals(token) : Promise.resolve([]),
       ]);
       setTestClockEnabled(clock.enabled);
       if (clock.frozen_at) {
@@ -90,6 +97,7 @@ export default function OfficerPage() {
       }
       setSlaAlerts(sla.alerts);
       setRecurrenceSignals(recurrence);
+      setApprovals(pendingApprovals);
     } catch (requestError) {
       setError(
         requestError instanceof Error
@@ -136,7 +144,7 @@ export default function OfficerPage() {
       setSession(authenticated);
       setPassword("");
       await refreshQueue(authenticated.access_token, authenticated.role);
-      await refreshOperations(authenticated.access_token);
+      await refreshOperations(authenticated.access_token, authenticated.role);
     } catch (requestError) {
       setError(
         requestError instanceof Error ? requestError.message : "Unable to sign in.",
@@ -162,6 +170,7 @@ export default function OfficerPage() {
       setSession(null);
       setSelected(null);
       setCases([]);
+      setApprovals([]);
       setSlaAlerts([]);
       setRecurrenceSignals([]);
       setBusy(false);
@@ -176,7 +185,7 @@ export default function OfficerPage() {
     try {
       await action();
       await refreshQueue(session.access_token, session.role);
-      await refreshOperations(session.access_token);
+      await refreshOperations(session.access_token, session.role);
       await loadCase(selected.reference_no, session.access_token);
       setNotice(success);
     } catch (requestError) {
@@ -341,6 +350,89 @@ export default function OfficerPage() {
         >
           TEST CLOCK ACTIVE — SLA and recurrence timing is simulated, not real time.
         </aside>
+      )}
+
+      {session.role === "supervisor" && (
+        <section className="mt-5 rounded-2xl border border-amber-300 bg-amber-50 p-4 shadow-sm">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="font-bold">Pending action approvals ({approvals.length})</h2>
+              <p className="mt-1 text-sm text-slate-700">
+                Review routing requests. Approval assigns the case to the category department.
+              </p>
+            </div>
+            <button
+              className="text-sm font-semibold text-emerald-800 underline"
+              disabled={busy}
+              onClick={() => void refreshOperations(session.access_token, session.role)}
+              type="button"
+            >
+              Refresh
+            </button>
+          </div>
+          {approvals.length === 0 ? (
+            <p className="mt-3 rounded-xl bg-white p-3 text-sm text-slate-600">
+              No cases are waiting for approval.
+            </p>
+          ) : (
+            <div className="mt-3 grid gap-3 md:grid-cols-2">
+              {approvals.map((item) => (
+                <article className="rounded-xl border border-amber-200 bg-white p-3" key={item.reference_no}>
+                  <p className="font-semibold">{item.reference_no}</p>
+                  <p className="mt-1 text-sm text-slate-600">
+                    Category: {item.category_id ?? "unclassified"} · Department: {item.department_id ?? "not configured"}
+                    {item.sensitive ? " · Sensitive" : ""}
+                  </p>
+                  <p className="mt-2 text-sm">{item.reason}</p>
+                  <label className="mt-3 block text-xs font-semibold text-slate-600">
+                    Assigned officer (optional)
+                    <input
+                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-normal"
+                      onChange={(event) => setApprovalAssignees((current) => ({
+                        ...current,
+                        [item.reference_no]: event.target.value,
+                      }))}
+                      value={approvalAssignees[item.reference_no] ?? ""}
+                    />
+                  </label>
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      className="rounded-lg bg-emerald-800 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                      disabled={busy || !item.department_id}
+                      onClick={() => void runOperationalAction(
+                        () => api.resolveApproval(
+                          item.reference_no,
+                          session.access_token,
+                          "APPROVE",
+                          approvalAssignees[item.reference_no] || undefined,
+                        ),
+                        `Approved routing for ${item.reference_no}.`,
+                      )}
+                      type="button"
+                    >
+                      Approve routing
+                    </button>
+                    <button
+                      className="rounded-lg border border-rose-300 px-3 py-2 text-sm font-semibold text-rose-800 disabled:opacity-50"
+                      disabled={busy}
+                      onClick={() => void runOperationalAction(
+                        () => api.resolveApproval(
+                          item.reference_no,
+                          session.access_token,
+                          "REJECT",
+                        ),
+                        `Rejected routing for ${item.reference_no}.`,
+                      )}
+                      type="button"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
       )}
 
       <div className="mt-5 grid gap-4 xl:grid-cols-3">

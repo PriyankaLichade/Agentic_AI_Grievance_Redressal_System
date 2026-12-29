@@ -2,6 +2,7 @@ import csv
 import json
 import logging
 import re
+import time
 import unicodedata
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -9,6 +10,7 @@ from typing import Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core import config
 from app.core.llm import LLMClient, LLMUnavailable
 from app.core.safety import screen_text
 
@@ -21,6 +23,53 @@ class StrictSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ComplaintEntity(StrictSchema):
+    kind: Literal["service", "asset", "place", "public_body"]
+    value: str = Field(min_length=1, max_length=160)
+    evidence: str = Field(min_length=1, max_length=400)
+
+
+class UnderstandingRequest(StrictSchema):
+    raw_text: str = Field(min_length=1, max_length=10000)
+    categories: list[dict[str, str]]
+    conversation: list[dict[str, str]] = Field(default_factory=list)
+    preferred_language: str | None = Field(default=None, max_length=40)
+    questions_asked: list[str] = Field(default_factory=list)
+    attachment_metadata: list[dict[str, str | int | bool | None]] = Field(
+        default_factory=list
+    )
+
+
+class UnderstandingResult(StrictSchema):
+    original_text: str
+    language: str
+    english_text: str | None = None
+    summary: str
+    category_id: str | None = None
+    category: str | None = None
+    subcategory: str | None = None
+    department_id: str | None = None
+    description: str | None = None
+    location: dict = Field(default_factory=dict)
+    urgency: Urgency | None = None
+    severity: Literal["low", "normal", "high", "critical", "unknown"] = "unknown"
+    entities: list[ComplaintEntity] = Field(default_factory=list)
+    missing_details: list[str] = Field(default_factory=list)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    requires_human_review: bool = False
+    processing_status: Literal["COMPLETED", "NEEDS_REVIEW", "FAILED"]
+    error_code: str | None = None
+    candidate_issues: list[dict] = Field(default_factory=list)
+    selected_issue_index: int | None = None
+    category_candidates: list[dict[str, str]] = Field(default_factory=list)
+    safety_flags: list[str] = Field(default_factory=list)
+    llm_failed: bool = False
+    extraction_failed: bool = False
+    safety_failed: bool = False
+    question: str | None = None
+    questions_asked: list[str] = Field(default_factory=list)
+
+
 class ExtractedProblem(StrictSchema):
     category_id: str | None = None
     description: str | None = None
@@ -30,6 +79,7 @@ class ExtractedProblem(StrictSchema):
     missing_details: list[str] = Field(default_factory=list)
     evidence: str | None = None
     urgency_evidence: str | None = None
+    entities: list[ComplaintEntity] = Field(default_factory=list)
 
 
 class IntakeExtraction(StrictSchema):
@@ -199,7 +249,7 @@ def _verified_location(
     return {"value": location, "verified": False, "status": "unknown"}
 
 
-class IntakeAgent:
+class UnderstandingAgent:
     def __init__(self, llm: LLMClient | None = None) -> None:
         self.llm = llm or LLMClient()
         graph = StateGraph(IntakeState)
@@ -303,9 +353,103 @@ class IntakeAgent:
             "confidence": confidence,
             "safety_flags": state["safety_flags"],
             "llm_failed": state["extraction_failed"] or state["safety_failed"],
+            "extraction_failed": state["extraction_failed"],
+            "safety_failed": state["safety_failed"],
             "question": question,
             "questions_asked": history,
         }
+
+    def process_structured(
+        self, request: UnderstandingRequest
+    ) -> UnderstandingResult:
+        started_at = time.perf_counter()
+        legacy = self.process(
+            request.raw_text,
+            request.categories,
+            conversation=request.conversation,
+            preferred_language=request.preferred_language,
+            questions_asked=request.questions_asked,
+        )
+        category = next(
+            (
+                item for item in request.categories
+                if item.get("category_id") == legacy["category_id"]
+            ),
+            None,
+        )
+        candidates = legacy["candidate_issues"]
+        selected_index = legacy["selected_issue_index"]
+        selected = (
+            candidates[selected_index]
+            if selected_index is not None and 0 <= selected_index < len(candidates)
+            else {}
+        )
+        entities = []
+        for item in selected.get("entities", []):
+            try:
+                entity = ComplaintEntity.model_validate(item)
+            except Exception:
+                continue
+            if _contains(request.raw_text, entity.value) and _contains(
+                request.raw_text, entity.evidence
+            ):
+                entities.append(entity)
+
+        urgency = legacy["urgency"]
+        failed = bool(legacy["extraction_failed"])
+        confidence = legacy["confidence"]
+        review = (
+            failed
+            or legacy["category_id"] is None
+            or confidence is None
+            or confidence < config.CONFIDENCE_THRESHOLD
+            or bool(legacy["missing_details"])
+        )
+        summary = (
+            legacy["description"] or legacy["english_text"] or request.raw_text
+        ).strip()
+        if len(summary) > 280:
+            summary = summary[:277].rsplit(" ", 1)[0] + "..."
+        result = UnderstandingResult(
+            original_text=request.raw_text,
+            language=legacy["language"],
+            english_text=legacy["english_text"],
+            summary=summary,
+            category_id=legacy["category_id"],
+            category=category.get("category") if category else None,
+            subcategory=category.get("subcategory") if category else None,
+            department_id=category.get("department_id") if category else None,
+            description=legacy["description"],
+            location=legacy["location"],
+            urgency=urgency,
+            severity=urgency or "unknown",
+            entities=entities,
+            missing_details=legacy["missing_details"],
+            confidence=confidence,
+            requires_human_review=review,
+            processing_status=(
+                "FAILED" if failed else "NEEDS_REVIEW" if review else "COMPLETED"
+            ),
+            error_code="UNDERSTANDING_LLM_UNAVAILABLE" if failed else None,
+            candidate_issues=legacy["candidate_issues"],
+            selected_issue_index=selected_index,
+            category_candidates=legacy["category_candidates"],
+            safety_flags=legacy["safety_flags"],
+            llm_failed=legacy["llm_failed"],
+            extraction_failed=legacy["extraction_failed"],
+            safety_failed=legacy["safety_failed"],
+            question=legacy["question"],
+            questions_asked=legacy["questions_asked"],
+        )
+        logger.info(
+            "understanding_agent_completed",
+            extra={
+                "category_id": result.category_id,
+                "processing_status": result.processing_status,
+                "latency_ms": max(0, round((time.perf_counter() - started_at) * 1000)),
+            },
+        )
+        return result
 
     def _extract_node(self, state: IntakeState) -> dict:
         prompt = (
@@ -314,8 +458,10 @@ class IntakeAgent:
             "without adding facts. Extract each distinct problem separately; never merge "
             "two problems. Use only the category IDs in the supplied database list, or "
             "null for no match. Never invent a location, urgency, description, or other "
-            "value. For every problem, include an exact evidence quote copied from the "
-            "user's text. Use null when evidence is absent. If there are multiple "
+            "value. Extract only public-service, public-asset, place, or public-body "
+            "entities; do not extract people, contact details, or private addresses. "
+            "Include exact evidence quotes copied from the user's text. Use null when "
+            "evidence is absent. If there are multiple "
             "problems and none is selected, ask which one to report first. Otherwise ask "
             "at most one concise next question in the user's language. Do not ask for "
             "phone numbers, email, Aadhaar, or a full name/address. Do not return a "
@@ -348,6 +494,11 @@ class IntakeAgent:
                 "urgency": problem.urgency
                 if problem.urgency and _contains(source_text, problem.urgency_evidence)
                 else None,
+                "entities": [
+                    entity for entity in problem.entities
+                    if _contains(source_text, entity.value)
+                    and _contains(source_text, entity.evidence)
+                ],
             }))
         selected_index = extraction.selected_problem_index
         extraction = extraction.model_copy(update={
@@ -416,3 +567,7 @@ class IntakeAgent:
         ):
             return strings["choose"] if problem_count > 1 and selected_index is None else strings["details"]
         return question
+
+
+# Existing imports stay valid while the first specialist has an explicit name.
+IntakeAgent = UnderstandingAgent

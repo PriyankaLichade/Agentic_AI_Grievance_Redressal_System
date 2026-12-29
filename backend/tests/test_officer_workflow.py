@@ -26,7 +26,7 @@ from app.db.models import (
 )
 from app.main import app
 
-_COMPLAINT = "The water supply is broken."
+_COMPLAINT = "A water supply outage is affecting Ward 4."
 _OFFICER_PASSWORD = "officer-test-password"
 _SUPERVISOR_PASSWORD = "supervisor-test-password"
 
@@ -44,6 +44,7 @@ class FakeLLM:
             problems=[ExtractedProblem(
                 category_id=category_id,
                 description="Water service is unavailable.",
+                location="Ward 4",
                 evidence=_COMPLAINT,
                 sentiment="negative",
             )],
@@ -247,6 +248,16 @@ def test_sensitive_case_requires_supervisor_and_view_is_audited(workflow_factory
             f"/officer/cases/{reference}", headers=officer_headers
         )
         assert denied.status_code == 403
+        pending = client.get("/officer/approvals", headers=supervisor_headers)
+        assert pending.status_code == 200
+        assert [item["reference_no"] for item in pending.json()] == [reference]
+        approved = client.post(
+            f"/officer/approvals/{reference}/resolve",
+            headers=supervisor_headers,
+            json={"decision": "APPROVE", "assignee": "Invented Sensitive Officer"},
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["status"] == "APPROVED"
         with Session(engine) as session:
             grievance = session.scalar(select(Grievance))
             assert grievance.sensitive is True
@@ -282,6 +293,16 @@ def test_double_confirmation_does_not_double_send_outbox_events(workflow_factory
 
         assert first.status_code == second.status_code == 200
         assert second.json()["already_confirmed"] is True
+        assert first.json()["decision"] == "HUMAN_REVIEW"
+        assert len(adapter.work_orders) == 0
+        assert len(adapter.citizen_messages) == 0
+        supervisor_headers = login(client, "supervisor")
+        approved = client.post(
+            f"/officer/approvals/{first.json()['reference_no']}/resolve",
+            headers=supervisor_headers,
+            json={"decision": "APPROVE", "assignee": "Invented Water Officer"},
+        )
+        assert approved.status_code == 200, approved.text
         assert len(adapter.work_orders) == 1
         assert len(adapter.citizen_messages) == 1
         outbound = str(adapter.work_orders + adapter.citizen_messages)
@@ -442,7 +463,7 @@ def test_five_same_confirmed_complaints_keep_five_tickets_and_group_once(
             assert len(citizen_events) == 5
             assert len({event.grievance_id for event in citizen_events}) == 5
             assert sum(item.status == "GROUPED" for item in assessments) == 4
-            assert all(item.policy_decision == "HUMAN_REVIEW" for item in policies)
+            assert all(item.policy_decision == "AUTO_PATH" for item in policies)
         assert len(adapter.citizen_messages) == 5
 
         officer_headers = login(client, "officer")

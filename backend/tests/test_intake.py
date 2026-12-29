@@ -10,10 +10,13 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.agents.intake import (
+    ComplaintEntity,
     ExtractedProblem,
     IntakeAgent,
     IntakeExtraction,
     SafetyAssessment,
+    UnderstandingAgent,
+    UnderstandingRequest,
     _verified_location,
 )
 from app.core.llm import LLMUnavailable
@@ -28,6 +31,7 @@ from app.db.models import (
     TicketAccess,
 )
 from app.main import app
+import app.main as main_module
 
 
 SOURCE = "No water supply in Ward 12."
@@ -50,6 +54,44 @@ def completed_extraction(**changes):
     }
     values.update(changes)
     return IntakeExtraction(**values)
+
+
+def test_understanding_agent_returns_validated_structured_result():
+    extraction = completed_extraction(problems=[ExtractedProblem(
+        category_id="CAT-WATER",
+        description="Water supply is unavailable.",
+        location="Ward 12",
+        urgency="high",
+        urgency_evidence="No water supply",
+        evidence=SOURCE,
+        entities=[ComplaintEntity(
+            kind="service",
+            value="water supply",
+            evidence="water supply",
+        )],
+    )])
+    agent = UnderstandingAgent(FakeLLM([extraction]))
+    result = agent.process_structured(UnderstandingRequest(
+        raw_text=SOURCE,
+        preferred_language="English",
+        categories=[{
+            "category_id": "CAT-WATER",
+            "category": "Water Supply",
+            "subcategory": "No water supply",
+            "department_id": "DEPT-WATER",
+        }],
+    ))
+
+    assert result.original_text == SOURCE
+    assert result.category_id == "CAT-WATER"
+    assert result.category == "Water Supply"
+    assert result.description == "Water supply is unavailable."
+    assert result.summary == result.description
+    assert result.urgency == "high"
+    assert result.severity == "high"
+    assert result.entities[0].value == "water supply"
+    assert result.processing_status == "COMPLETED"
+    assert result.requires_human_review is False
 
 
 class FakeLLM:
@@ -243,10 +285,13 @@ def test_grievance_trace_sends_only_whitelisted_metadata(api_factory, monkeypatc
     assert langfuse_client.names == [
         "grievance-redressal",
         "Intake",
-        "Case Memory",
+        "Verification",
+        "Retrieval",
+        "Grouping",
         "Policy",
         "Decision",
         "Action",
+        "Prediction",
     ]
     sent = json.dumps(langfuse_client.updates)
     for private_value in (*private_values, started["access_token"], text):
@@ -404,6 +449,61 @@ def test_llm_failure_keeps_draft_and_routes_confirmed_ticket_to_human(api_factor
             assert access.policy_decision == "HUMAN_REVIEW"
 
 
+def test_registered_citizen_owns_confirmed_authenticated_draft(api_factory, monkeypatch):
+    monkeypatch.setattr(main_module, "_memory_embedder", lambda: (None, "test fallback"))
+    with api_factory(FakeLLM()) as (client, _engine):
+        registered = client.post(
+            "/api/auth/register",
+            json={
+                "email": "owner@example.org",
+                "password": "long-enough-test-passphrase",
+                "display_name": "Complaint Owner",
+            },
+        )
+        assert registered.status_code == 201, registered.text
+        login = client.post(
+            "/api/auth/login",
+            json={"email": "owner@example.org", "password": "long-enough-test-passphrase"},
+        )
+        assert login.status_code == 200, login.text
+        citizen_token = login.json()["access_token"]
+
+        started = client.post(
+            "/intake/drafts",
+            headers={"Authorization": f"Bearer {citizen_token}"},
+            json={"text": SOURCE, "language": "English"},
+        )
+        assert started.status_code == 200, started.text
+        draft = started.json()
+        confirmed = client.post(
+            f"/intake/drafts/{draft['draft']['draft_id']}/confirm",
+            headers={"Authorization": f"Bearer {draft['access_token']}"},
+        )
+        assert confirmed.status_code == 200, confirmed.text
+
+        history = client.get(
+            "/api/complaints",
+            headers={"Authorization": f"Bearer {citizen_token}"},
+        )
+        assert history.status_code == 200, history.text
+        assert [item["reference_no"] for item in history.json()] == [
+            confirmed.json()["reference_no"]
+        ]
+
+
+def test_verification_privacy_signal_keeps_complaint_and_routes_to_review(api_factory):
+    text = f"{SOURCE} Please contact me at citizen@example.org."
+    with api_factory(FakeLLM()) as (client, _engine):
+        started = start_draft(client, text=text)
+        assert started["draft"]["status"] == "DRAFT"
+        assert "IDENTIFIER_PRESENT" in started["draft"]["safety_flags"]
+
+        confirmed = client.post(
+            f"/intake/drafts/{started['draft']['draft_id']}/confirm",
+            headers={"Authorization": f"Bearer {started['access_token']}"},
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["decision"] == "HUMAN_REVIEW"
 def test_unknown_model_category_is_discarded_and_reviewed(api_factory):
     problem = ExtractedProblem(
         category_id="NOT-IN-DATABASE",

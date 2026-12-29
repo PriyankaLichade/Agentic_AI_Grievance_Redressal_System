@@ -62,7 +62,16 @@ export default function HomePage() {
     setError("");
     try {
       if (!draft) {
-        const result = await api.startDraft(message, language);
+        const savedCitizenSession = sessionStorage.getItem("ai-redressable-citizen");
+        let citizenToken: string | undefined;
+        if (savedCitizenSession) {
+          try {
+            citizenToken = (JSON.parse(savedCitizenSession) as { access_token?: string }).access_token;
+          } catch {
+            sessionStorage.removeItem("ai-redressable-citizen");
+          }
+        }
+        const result = await api.startDraft(message, language, citizenToken);
         const nextMessages: ChatMessage[] = [{ role: "citizen", text: message }];
         if (result.draft.question) {
           nextMessages.push({ role: "assistant", text: result.draft.question });
@@ -193,10 +202,16 @@ export default function HomePage() {
       <header className="mb-6 flex items-center justify-between gap-4">
         <div>
           <p className="text-sm font-semibold uppercase tracking-[0.16em] text-emerald-800">
-            District grievance support
+            AI Redressable Intelligence System
           </p>
           <h1 className="mt-1 text-2xl font-bold sm:text-3xl">How can we help?</h1>
         </div>
+        <Link
+          className="rounded-xl px-3 py-2 text-sm font-semibold text-emerald-900 underline-offset-4 hover:underline"
+          href="/account"
+        >
+          Citizen account
+        </Link>
         <Link
           className="rounded-xl px-3 py-2 text-sm font-semibold text-emerald-900 underline-offset-4 hover:underline"
           href="/track"

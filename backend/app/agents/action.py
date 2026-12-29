@@ -1,6 +1,9 @@
+import logging
 import time
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -13,6 +16,7 @@ from app.db.models import (
 )
 
 _MAX_DELIVERY_ATTEMPTS = 3
+logger = logging.getLogger(__name__)
 
 
 class MockOutboundAdapter:
@@ -172,3 +176,141 @@ def retry_event(
     event.last_error = None
     session.flush()
     return dispatch_event(session, event, adapter)
+
+
+class ActionSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ActionRequest(ActionSchema):
+    grievance_id: int = Field(gt=0)
+    reference_no: str = Field(min_length=1, max_length=80)
+    category_id: str | None = None
+    department_id: str | None = None
+    assignee: str | None = None
+    sla_days: int | None = Field(default=None, gt=0)
+    decision: Literal["AUTO_PATH", "ROUTE_TO_OFFICER", "HUMAN_REVIEW"]
+    sensitive: bool
+    approval_granted: bool = False
+    urgent_alert: bool = False
+    sentiment: Literal["positive", "neutral", "negative", "unknown"] = "unknown"
+    policy_reason: str = Field(default="", max_length=500)
+
+
+class ActionResult(ActionSchema):
+    reference_no: str
+    state: Literal[
+        "EXECUTED", "PARTIAL_FAILURE", "PENDING_HUMAN_APPROVAL", "SKIPPED"
+    ]
+    department_id: str | None = None
+    assignee: str | None = None
+    action_codes: list[Literal["CASE_ASSIGNED", "WORK_ORDER", "CITIZEN_MESSAGE"]] = Field(
+        default_factory=list
+    )
+    delivery_statuses: list[Literal["PENDING", "SENT", "FAILED"]] = Field(
+        default_factory=list
+    )
+    approval_required: bool
+    ai_can_close: Literal[False] = False
+    explanation: str
+
+
+class ActionAgent:
+    """Executes only policy-authorized routine routing and notifications."""
+
+    def execute(
+        self,
+        session: Session,
+        grievance: Grievance,
+        category: Category | None,
+        request: ActionRequest,
+        *,
+        adapter: MockOutboundAdapter,
+    ) -> ActionResult:
+        if (
+            grievance.id != request.grievance_id
+            or grievance.reference_no != request.reference_no
+            or grievance.category_id != request.category_id
+        ):
+            raise ValueError("Action request does not match the stored grievance.")
+
+        if (
+            (request.sensitive or request.decision == "HUMAN_REVIEW")
+            and not request.approval_granted
+        ):
+            result = ActionResult(
+                reference_no=grievance.reference_no,
+                state="PENDING_HUMAN_APPROVAL",
+                approval_required=True,
+                explanation=(
+                    "Sensitive or uncertain cases require an authorized human "
+                    "review before routing actions are sent."
+                ),
+            )
+            logger.info(
+                "action_agent_waiting_for_approval",
+                extra={"reference_no": grievance.reference_no, "reason": "HUMAN_REVIEW"},
+            )
+            return result
+
+        if (
+            category is None
+            or not request.department_id
+            or request.department_id != category.department_id
+        ):
+            return ActionResult(
+                reference_no=grievance.reference_no,
+                state="SKIPPED",
+                approval_required=True,
+                explanation="A valid database-backed department assignment is unavailable.",
+            )
+
+        assignment = assign_after_confirmation(
+            session,
+            grievance,
+            category,
+            {
+                "decision": request.decision,
+                "department_id": request.department_id,
+                "assignee": request.assignee,
+                "sla_days": request.sla_days,
+                "urgent_alert": request.urgent_alert,
+                "reason": request.policy_reason,
+            },
+            sentiment=request.sentiment,
+            adapter=adapter,
+        )
+        if assignment is None:
+            return ActionResult(
+                reference_no=grievance.reference_no,
+                state="SKIPPED",
+                approval_required=True,
+                explanation="The policy did not authorize a routable department.",
+            )
+        events = session.scalars(
+            select(OutboxEvent).where(OutboxEvent.grievance_id == grievance.id)
+        ).all()
+        failed = any(event.status == "FAILED" for event in events)
+        result = ActionResult(
+            reference_no=grievance.reference_no,
+            state="PARTIAL_FAILURE" if failed else "EXECUTED",
+            department_id=assignment.department_id,
+            assignee=assignment.assignee,
+            action_codes=["CASE_ASSIGNED", *(event.event_type for event in events)],
+            delivery_statuses=[event.status for event in events],
+            approval_required=False,
+            explanation=(
+                "Authorized department routing completed; AI cannot close the case."
+                if not failed
+                else "Routing was recorded, but one or more simulated notifications failed."
+            ),
+        )
+        logger.info(
+            "action_agent_completed",
+            extra={
+                "state": result.state,
+                "action_count": len(result.action_codes),
+                "delivery_statuses": result.delivery_statuses,
+            },
+        )
+        return result

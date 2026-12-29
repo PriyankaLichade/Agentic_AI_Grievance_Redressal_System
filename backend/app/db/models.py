@@ -17,6 +17,25 @@ class Base(DeclarativeBase):
     pass
 
 
+class CitizenUser(Base):
+    __tablename__ = "citizen_users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(120), default="")
+    password_hash: Mapped[str] = mapped_column(String)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class CitizenLoginSession(Base):
+    __tablename__ = "citizen_login_sessions"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("citizen_users.id"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class Department(Base):
     __tablename__ = "departments"
     department_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -156,6 +175,28 @@ class IntakeDraft(Base):
     )
 
 
+class CitizenDraftOwnership(Base):
+    __tablename__ = "citizen_draft_ownership"
+    draft_id: Mapped[str] = mapped_column(
+        ForeignKey("intake_drafts.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("citizen_users.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class CitizenComplaintOwnership(Base):
+    __tablename__ = "citizen_complaint_ownership"
+    grievance_id: Mapped[int] = mapped_column(
+        ForeignKey("grievances.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("citizen_users.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class IntakeTraceState(Base):
     __tablename__ = "intake_trace_state"
     draft_id: Mapped[str] = mapped_column(
@@ -221,6 +262,27 @@ class CaseAssignment(Base):
     revision: Mapped[int] = mapped_column(Integer, default=1)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now, onupdate=now
+    )
+
+
+class ActionApproval(Base):
+    __tablename__ = "action_approvals"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('PENDING', 'APPROVED', 'REJECTED')",
+            name="valid_action_approval_status",
+        ),
+    )
+    grievance_id: Mapped[int] = mapped_column(
+        ForeignKey("grievances.id"), primary_key=True
+    )
+    status: Mapped[str] = mapped_column(String, default="PENDING", index=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    decided_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
 

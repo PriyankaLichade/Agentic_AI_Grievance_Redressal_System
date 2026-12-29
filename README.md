@@ -1,4 +1,4 @@
-# District Grievance Redressal System (Agentic AI)
+# AI_Redressable_Intelligence_System
 
 Turns a submit-and-wait grievance portal into an assisted redressal workflow:
 citizens describe problems in their own words, AI structures them, policy rules
@@ -21,12 +21,19 @@ decide what may be automated, and officers handle sensitive or uncertain cases.
 - Hotspot map, decision receipt, safety vs automation chart
 
 ## Tech stack
-FastAPI, LangGraph, Next.js, Tailwind CSS, SQLite (PostgreSQL planned),
+FastAPI, LangGraph, Next.js, Tailwind CSS, PostgreSQL,
 Gemini and Groq
 
 ## Run locally (Windows)
-Copy `.env.example` to `.env`, add your keys, and set
-`DATABASE_URL=sqlite:///./grievance.db`. Put the CSV files in `data/`.
+Copy `.env.example` to `.env`, set private officer credentials, and put the
+CSV files in `data/`. PostgreSQL is the configured runtime database; Docker
+Compose starts the local PostgreSQL/pgvector service on port 5433.
+
+```powershell
+docker compose up -d db
+```
+
+Then in the backend terminal:
 
 ```powershell
 cd backend
@@ -94,6 +101,8 @@ See the [Langfuse Python SDK instrumentation docs](https://langfuse.com/docs/obs
 - AI output can be wrong; sensitive and uncertain cases need human review
 - Masking does not detect names or addresses
 - Prototype with synthetic data, not an official government service
+- Schema startup currently uses SQLAlchemy `create_all`; Alembic migrations
+  have not yet been added
 
 ## Data
 Development uses synthetic HackFusion mock data. Village names come from the
