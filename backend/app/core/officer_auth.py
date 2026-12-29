@@ -4,15 +4,22 @@ import hashlib
 import hmac
 import os
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import case, delete, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from app.db.models import OfficerLoginSession, OfficerUser
+from app.db.models import LoginThrottle, OfficerLoginSession, OfficerUser
 
 _HASH_ITERATIONS = 310_000
 _SESSION_HOURS = 8
+_LOGIN_FAILURE_WINDOW_SECONDS = 900
+_LOGIN_LOCKOUT_SECONDS = 900
+_LOGIN_MAX_FAILURES = 5
+_failures_since_cleanup = 0
 
 
 def normalize_username(username: str) -> str:
@@ -63,6 +70,12 @@ def seed_demo_users(session: Session) -> None:
             "supervisor",
         ),
     )
+    officer_username = os.getenv("DEMO_OFFICER_USERNAME", "").strip()
+    officer_password = os.getenv("DEMO_OFFICER_PASSWORD", "")
+    if not officer_username or not officer_password:
+        raise ValueError(
+            "DEMO_OFFICER_USERNAME and DEMO_OFFICER_PASSWORD are required."
+        )
     seen_usernames: set[str] = set()
     for username_key, password_key, role in configured:
         username = os.getenv(username_key, "").strip()
@@ -71,11 +84,21 @@ def seed_demo_users(session: Session) -> None:
             continue
         if not username or not password:
             raise ValueError(f"{username_key} and {password_key} must both be configured.")
-        if len(password) < 12:
-            raise ValueError(f"{password_key} must contain at least 12 characters.")
+        character_classes = sum((
+            any(char.islower() for char in password),
+            any(char.isupper() for char in password),
+            any(char.isdigit() for char in password),
+            any(not char.isalnum() for char in password),
+        ))
+        if len(password) < 16 or len(set(password)) < 8 or character_classes < 3:
+            raise ValueError(f"{password_key} must be a non-default password of at least 16 characters.")
         normalized = normalize_username(username)
+        if normalized in {"admin", "officer", "supervisor", "administrator", "root"}:
+            raise ValueError(f"{username_key} must not use a default or privileged name.")
+        if password.casefold() in normalized or normalized in password.casefold():
+            raise ValueError(f"{password_key} must not contain the username.")
         if normalized in seen_usernames:
-            raise ValueError("Demo officer usernames must be unique across roles.")
+            raise ValueError("Configured officer usernames must be unique across roles.")
         seen_usernames.add(normalized)
 
         user = session.scalar(
@@ -108,6 +131,75 @@ def authenticate_user(
     if user is None or not user.is_active or not verify_password(password, user.password_hash):
         return None
     return user
+
+
+def login_is_locked(session: Session, username: str) -> bool:
+    key = hashlib.sha256(normalize_username(username).encode("utf-8")).hexdigest()
+    throttle = session.get(LoginThrottle, key)
+    if throttle is None or throttle.locked_until is None:
+        return False
+    if throttle.locked_until <= time.time():
+        throttle.locked_until = None
+        throttle.failed_attempts = 0
+        session.flush()
+        return False
+    return True
+
+
+def record_login_failure(session: Session, username: str) -> None:
+    global _failures_since_cleanup
+    now = time.time()
+    key = hashlib.sha256(normalize_username(username).encode("utf-8")).hexdigest()
+    table = LoginThrottle.__table__
+    insert = {
+        "sqlite": sqlite_insert,
+        "postgresql": postgresql_insert,
+    }.get(session.get_bind().dialect.name)
+    if insert is None:
+        raise RuntimeError(
+            f"Login lockout is unsupported for database dialect "
+            f"{session.get_bind().dialect.name}."
+        )
+    reset_window = table.c.window_started_at <= now - _LOGIN_FAILURE_WINDOW_SECONDS
+    incremented = case((reset_window, 1), else_=table.c.failed_attempts + 1)
+    lock_after_failure = case(
+        (incremented >= _LOGIN_MAX_FAILURES, now + _LOGIN_LOCKOUT_SECONDS),
+        else_=None,
+    )
+    session.execute(
+        insert(table).values(
+            account_hash=key,
+            failed_attempts=1,
+            window_started_at=now,
+            locked_until=None,
+        ).on_conflict_do_update(
+            index_elements=[table.c.account_hash],
+            set_={
+                "failed_attempts": incremented,
+                "window_started_at": case(
+                    (reset_window, now),
+                    else_=table.c.window_started_at,
+                ),
+                "locked_until": case(
+                    (reset_window, lock_after_failure),
+                    else_=case(
+                        (incremented >= _LOGIN_MAX_FAILURES, now + _LOGIN_LOCKOUT_SECONDS),
+                        else_=table.c.locked_until,
+                    ),
+                ),
+            },
+        )
+    )
+    _failures_since_cleanup += 1
+    if _failures_since_cleanup >= 200:
+        session.execute(
+            delete(LoginThrottle).where(
+                LoginThrottle.window_started_at < now - _LOGIN_FAILURE_WINDOW_SECONDS,
+                (LoginThrottle.locked_until.is_(None))
+                | (LoginThrottle.locked_until < now),
+            )
+        )
+        _failures_since_cleanup = 0
 
 
 def create_login_session(

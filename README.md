@@ -26,7 +26,15 @@ Gemini and Groq
 
 ## Run locally (Windows)
 Copy `.env.example` to `.env`, add your keys, and set
-`DATABASE_URL=sqlite:///./grievance.db`. Put the CSV files in `data/`.
+`DATABASE_URL=sqlite:///./grievance.db`. Set a unique officer username and a
+non-default password of at least 16 characters; the API refuses to start
+without them. Put the CSV files in `data/`.
+
+Citizen OTP is swappable through `CITIZEN_OTP_PROVIDER`. The included
+`development` provider is local-only and returns a marked development code in
+the API response; it is rejected when `APP_ENV=production`. Production must
+configure a provider as `module:factory` and set `CITIZEN_IDENTITY_PEPPER`.
+Citizen identifiers are stored as keyed hashes, not returned in API responses.
 
 ```powershell
 cd backend

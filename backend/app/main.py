@@ -2,19 +2,30 @@ import asyncio
 import hashlib
 import hmac
 import math
+import os
 import secrets
 import time
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core import config
+from app.core.citizen_auth import (
+    DevelopmentOtpProvider,
+    create_challenge,
+    identifier_hash,
+    load_otp_provider,
+    session_for_token,
+    validate_identifier,
+    verify_challenge,
+)
 from app.agents.action import (
     MockOutboundAdapter,
     assign_after_confirmation,
@@ -41,10 +52,14 @@ from app.core.memory import (
 from app.core.officer_auth import (
     authenticate_user,
     create_login_session,
+    login_is_locked,
+    normalize_username,
+    record_login_failure,
     revoke_login_session,
     seed_demo_users,
     user_for_token,
 )
+from app.core.rate_limit import enforce_rate_limit
 from app.core.safety import has_immediate_danger
 from app.core.status_transitions import (
     InvalidStatusTransition,
@@ -71,6 +86,7 @@ from app.db.models import (
     Grievance,
     IntakeDraft,
     IntakeTraceState,
+    LoginThrottle,
     OfficerUser,
     OutboxEvent,
     RecurrenceSignal,
@@ -84,13 +100,90 @@ from app.db.session import SessionLocal, engine
 from app.db.reindex_memory import ensure_history_index_current
 
 
+class RequestBodyLimitMiddleware:
+    def __init__(self, app: ASGIApp, *, max_bytes: int = 65_536) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > self.max_bytes:
+                response = b'{"detail":"Request body exceeds the 65536-byte limit."}'
+                await send({
+                    "type": "http.response.start",
+                    "status": 413,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(response)).encode("ascii")),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": response})
+                return
+            if not message.get("more_body", False):
+                break
+
+        replayed = False
+
+        async def replay_body() -> Message:
+            nonlocal replayed
+            if replayed:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            replayed = True
+            return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+        await self.app(scope, replay_body, send)
+
+
+def _ensure_additive_columns(database_engine) -> None:
+    additions = {
+        "intake_drafts": {
+            "citizen_identifier_hash": "VARCHAR",
+        },
+        "ticket_access": {
+            "citizen_identifier_hash": "VARCHAR",
+        },
+    }
+    inspector = inspect(database_engine)
+    with database_engine.begin() as connection:
+        for table_name, columns in additions.items():
+            if not inspector.has_table(table_name):
+                continue
+            existing = {column["name"] for column in inspector.get_columns(table_name)}
+            for name, sql_type in columns.items():
+                if name not in existing:
+                    connection.execute(text(
+                        f"ALTER TABLE {table_name} ADD COLUMN {name} {sql_type}"
+                    ))
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     database_engine = getattr(application.state, "database_engine", engine)
     install_audit_append_only(database_engine)
     Base.metadata.create_all(database_engine)
+    _ensure_additive_columns(database_engine)
     with Session(database_engine) as session:
         seed_demo_users(session)
+    otp_provider = getattr(application.state, "citizen_otp_provider", None)
+    if otp_provider is None:
+        otp_provider = load_otp_provider()
+        application.state.citizen_otp_provider = otp_provider
+    if os.getenv("APP_ENV", "development").casefold() == "production":
+        if isinstance(otp_provider, DevelopmentOtpProvider):
+            raise ValueError("The development citizen OTP provider cannot run in production.")
+        if len(os.getenv("CITIZEN_IDENTITY_PEPPER", "").strip()) < 32:
+            raise ValueError(
+                "CITIZEN_IDENTITY_PEPPER must contain at least 32 characters in production."
+            )
     monitor_task = None
     if database_engine is engine:
         monitor_task = asyncio.create_task(_sla_monitor_loop(database_engine))
@@ -107,6 +200,7 @@ async def lifespan(application: FastAPI):
 
 
 app = FastAPI(title="District Grievance API", lifespan=lifespan)
+app.add_middleware(RequestBodyLimitMiddleware, max_bytes=65_536)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000"],
@@ -143,10 +237,17 @@ def _monitor_with_engine(database_engine) -> dict[str, int]:
 
 
 class PolicyEvaluationRequest(BaseModel):
-    category_id: str | None = None
+    category_id: str | None = Field(default=None, max_length=120)
     confidence: Any = None
-    complaint_text: str
-    safety_flags: list[str] = Field(default_factory=list)
+    complaint_text: str = Field(min_length=1, max_length=10000)
+    safety_flags: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("safety_flags")
+    @classmethod
+    def bound_safety_flags(cls, values: list[str]) -> list[str]:
+        if any(len(value) > 80 for value in values):
+            raise ValueError("Safety flags must be at most 80 characters.")
+        return values
 
 
 class DraftStartRequest(BaseModel):
@@ -213,6 +314,18 @@ class SlaTestClockRequest(BaseModel):
     frozen_at: datetime | None = None
 
 
+class CitizenOtpRequest(BaseModel):
+    identifier: str = Field(min_length=3, max_length=254)
+    purpose: str = Field(default="login", pattern="^(login|recovery)$")
+
+
+class CitizenOtpVerifyRequest(BaseModel):
+    identifier: str = Field(min_length=3, max_length=254)
+    challenge_id: str = Field(min_length=20, max_length=80)
+    code: str = Field(min_length=6, max_length=6, pattern="^[0-9]{6}$")
+    purpose: str = Field(default="login", pattern="^(login|recovery)$")
+
+
 def _database_engine():
     return getattr(app.state, "database_engine", engine)
 
@@ -221,6 +334,64 @@ def get_db():
     factory = SessionLocal if _database_engine() is engine else sessionmaker(_database_engine())
     with factory() as session:
         yield session
+
+
+def _request_account(
+    db: Session,
+    authorization: str | None,
+    client_ip: str,
+) -> str:
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.removeprefix("Bearer ").strip()
+        citizen = session_for_token(db, token) if token else None
+        if citizen is not None:
+            return citizen.identifier_hash
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return f"anonymous:{client_ip}"
+
+
+def _audit_auth_event(
+    db: Session,
+    action: str,
+    *,
+    actor: str,
+    reason: str,
+) -> None:
+    db.add(AuditLog(
+        actor=actor,
+        action=action,
+        reasoning=reason[:240],
+        timestamp=datetime.now(timezone.utc),
+    ))
+
+
+def _authenticated_citizen(
+    db: Session,
+    authorization: str | None,
+):
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    token = authorization.removeprefix("Bearer ").strip()
+    return session_for_token(db, token) if token else None
+
+
+def _enforce_intake_rate(
+    db: Session,
+    request: Request,
+    authorization: str | None,
+    *,
+    citizen_account: str | None = None,
+) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    enforce_rate_limit(
+        db,
+        request,
+        scope="intake",
+        account=citizen_account or _request_account(db, authorization, client_ip),
+        ip_limit=20,
+        account_limit=30,
+        window_seconds=60,
+    )
 
 
 def current_officer(
@@ -281,14 +452,26 @@ def _draft_by_token(
         raise HTTPException(status_code=404, detail="Draft not found.")
     token = authorization.removeprefix("Bearer ").strip()
     draft = db.get(IntakeDraft, draft_id)
-    if (
-        draft is None
-        or not token
-        or not hmac.compare_digest(
+    authorized = bool(
+        draft is not None
+        and token
+        and hmac.compare_digest(
             draft.access_token_hash,
             hashlib.sha256(token.encode("utf-8")).hexdigest(),
         )
+    )
+    citizen = _authenticated_citizen(db, authorization)
+    if (
+        not authorized
+        and draft is not None
+        and citizen is not None
+        and draft.citizen_identifier_hash is not None
     ):
+        authorized = hmac.compare_digest(
+            draft.citizen_identifier_hash,
+            citizen.identifier_hash,
+        )
+    if draft is None or not authorized:
         raise HTTPException(status_code=404, detail="Draft not found.")
     return draft, token
 
@@ -313,14 +496,30 @@ def _authorized_ticket(
         select(Grievance).where(Grievance.reference_no == reference_no)
     )
     access = db.get(TicketAccess, grievance.id) if grievance else None
-    if (
-        grievance is None
-        or access is None
-        or not token
-        or not hmac.compare_digest(
+    authorized = bool(
+        grievance is not None
+        and access is not None
+        and token
+        and hmac.compare_digest(
             access.access_token_hash,
             hashlib.sha256(token.encode("utf-8")).hexdigest(),
         )
+    )
+    citizen = _authenticated_citizen(db, authorization)
+    if (
+        not authorized
+        and citizen is not None
+        and access is not None
+        and access.citizen_identifier_hash is not None
+    ):
+        authorized = hmac.compare_digest(
+            access.citizen_identifier_hash,
+            citizen.identifier_hash,
+        )
+    if (
+        grievance is None
+        or access is None
+        or not authorized
     ):
         raise HTTPException(status_code=404, detail="Ticket not found.")
     return grievance, access
@@ -478,6 +677,118 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/health/live")
+def health_live():
+    return {"status": "live"}
+
+
+@app.get("/health/ready")
+def health_ready():
+    try:
+        with _database_engine().connect() as connection:
+            connection.execute(select(1))
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Database is unavailable.",
+        ) from error
+    return {"status": "ready", "database": "ok"}
+
+
+@app.post("/citizen/auth/request-otp")
+def citizen_request_otp(
+    payload: CitizenOtpRequest,
+    http_request: Request,
+    db: Session = Depends(get_db),
+):
+    try:
+        identifier = validate_identifier(payload.identifier)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    enforce_rate_limit(
+        db,
+        http_request,
+        scope="citizen-otp-request",
+        account=identifier_hash(identifier),
+        ip_limit=10,
+        account_limit=3,
+        window_seconds=300,
+    )
+    challenge, code = create_challenge(
+        db,
+        identifier=identifier,
+        purpose=payload.purpose,
+    )
+    provider = getattr(app.state, "citizen_otp_provider", None) or load_otp_provider()
+    provider.send_otp(identifier, code)
+    _audit_auth_event(
+        db,
+        "CITIZEN_OTP_REQUESTED",
+        actor="CITIZEN",
+        reason="Citizen one-time code requested.",
+    )
+    result = {
+        "challenge_id": challenge.id,
+        "expires_in_seconds": 300,
+        "message": "If this identifier can receive a code, one has been sent.",
+    }
+    if isinstance(provider, DevelopmentOtpProvider):
+        result["development_code"] = code
+        result["development_only"] = True
+    db.commit()
+    return result
+
+
+@app.post("/citizen/auth/verify-otp")
+def citizen_verify_otp(
+    payload: CitizenOtpVerifyRequest,
+    http_request: Request,
+    db: Session = Depends(get_db),
+):
+    try:
+        identifier = validate_identifier(payload.identifier)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    enforce_rate_limit(
+        db,
+        http_request,
+        scope="citizen-otp-verify",
+        account=identifier_hash(identifier),
+        ip_limit=20,
+        account_limit=10,
+        window_seconds=300,
+    )
+    verified = verify_challenge(
+        db,
+        challenge_id=payload.challenge_id,
+        identifier=identifier,
+        purpose=payload.purpose,
+        code=payload.code,
+    )
+    if verified is None:
+        _audit_auth_event(
+            db,
+            "CITIZEN_LOGIN_FAILED",
+            actor="CITIZEN",
+            reason="Citizen one-time code verification failed.",
+        )
+        db.commit()
+        raise HTTPException(status_code=401, detail="Invalid or expired code.")
+    login_session, access_token = verified
+    _audit_auth_event(
+        db,
+        "CITIZEN_LOGIN_SUCCEEDED",
+        actor="CITIZEN",
+        reason="Citizen one-time code verified.",
+    )
+    db.commit()
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "expires_at": login_session.expires_at,
+    }
+
+
 @app.get("/categories")
 def categories(db: Session = Depends(get_db)):
     rows = db.scalars(select(Category).order_by(Category.category_id))
@@ -494,8 +805,20 @@ def departments(db: Session = Depends(get_db)):
 @app.post("/policy/evaluate")
 def evaluate_policy_dry_run(
     request: PolicyEvaluationRequest,
+    http_request: Request,
+    authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
+    client_ip = http_request.client.host if http_request.client else "unknown"
+    enforce_rate_limit(
+        db,
+        http_request,
+        scope="policy-evaluation",
+        account=_request_account(db, authorization, client_ip),
+        ip_limit=30,
+        account_limit=60,
+        window_seconds=60,
+    )
     category = db.get(Category, request.category_id) if request.category_id else None
     result = evaluate_policy(
         category_id=request.category_id,
@@ -524,11 +847,26 @@ def evaluate_policy_dry_run(
 
 
 @app.post("/intake/drafts")
-def start_intake_draft(request: DraftStartRequest, db: Session = Depends(get_db)):
+def start_intake_draft(
+    request: DraftStartRequest,
+    http_request: Request,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    citizen = _authenticated_citizen(db, authorization)
+    _enforce_intake_rate(
+        db,
+        http_request,
+        authorization,
+        citizen_account=citizen.identifier_hash if citizen else None,
+    )
+    if authorization and citizen is None:
+        raise HTTPException(status_code=401, detail="Citizen session is invalid or expired.")
     access_token = secrets.token_urlsafe(32)
     draft = IntakeDraft(
         id=secrets.token_urlsafe(18),
         access_token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
+        citizen_identifier_hash=citizen.identifier_hash if citizen else None,
         original_text=request.text,
         current_text=request.text,
         preferred_language=request.language or "",
@@ -547,10 +885,15 @@ def start_intake_draft(request: DraftStartRequest, db: Session = Depends(get_db)
 def reply_to_intake_draft(
     draft_id: str,
     request: DraftTextRequest,
+    http_request: Request,
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
     draft, _ = _draft_by_token(db, draft_id, authorization)
+    _enforce_intake_rate(
+        db, http_request, authorization,
+        citizen_account=draft.citizen_identifier_hash,
+    )
     if draft.status != "DRAFT":
         raise HTTPException(status_code=409, detail="Draft is no longer open.")
     draft.conversation.append({"role": "user", "content": request.text})
@@ -564,10 +907,15 @@ def reply_to_intake_draft(
 def edit_intake_draft(
     draft_id: str,
     request: DraftTextRequest,
+    http_request: Request,
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
     draft, _ = _draft_by_token(db, draft_id, authorization)
+    _enforce_intake_rate(
+        db, http_request, authorization,
+        citizen_account=draft.citizen_identifier_hash,
+    )
     if draft.status != "DRAFT":
         raise HTTPException(status_code=409, detail="Draft is no longer open.")
     draft.current_text = request.text
@@ -581,10 +929,15 @@ def edit_intake_draft(
 @app.post("/intake/drafts/{draft_id}/confirm")
 def confirm_intake_draft(
     draft_id: str,
+    http_request: Request,
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
     draft, draft_token = _draft_by_token(db, draft_id, authorization)
+    _enforce_intake_rate(
+        db, http_request, authorization,
+        citizen_account=draft.citizen_identifier_hash,
+    )
     if draft.status == "CONFIRMED" and draft.ticket_id is not None:
         grievance = db.get(Grievance, draft.ticket_id)
         if grievance is None:
@@ -661,6 +1014,7 @@ def confirm_intake_draft(
     access = TicketAccess(
         ticket_id=grievance.id,
         access_token_hash=hashlib.sha256(ticket_token.encode("utf-8")).hexdigest(),
+        citizen_identifier_hash=draft.citizen_identifier_hash,
         english_text=draft.english_text,
         description=draft.description,
         urgency=draft.urgency,
@@ -808,10 +1162,15 @@ def confirm_intake_draft(
 @app.post("/intake/drafts/{draft_id}/cancel")
 def cancel_intake_draft(
     draft_id: str,
+    http_request: Request,
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
     draft, _ = _draft_by_token(db, draft_id, authorization)
+    _enforce_intake_rate(
+        db, http_request, authorization,
+        citizen_account=draft.citizen_identifier_hash,
+    )
     if draft.status != "DRAFT":
         raise HTTPException(status_code=409, detail="Draft cannot be cancelled.")
     draft.status = "CANCELLED"
@@ -822,9 +1181,11 @@ def cancel_intake_draft(
 @app.get("/intake/tickets/{reference_no}/track")
 def track_intake_ticket(
     reference_no: str,
+    http_request: Request,
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
+    _enforce_intake_rate(db, http_request, authorization)
     grievance, access = _authorized_ticket(db, reference_no, authorization)
     proposal = db.get(ResolutionProposal, grievance.id)
     return {
@@ -844,9 +1205,11 @@ def track_intake_ticket(
 @app.post("/intake/tickets/{reference_no}/resolution/confirm")
 def confirm_proposed_resolution(
     reference_no: str,
+    http_request: Request,
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
+    _enforce_intake_rate(db, http_request, authorization)
     grievance, _ = _authorized_ticket(db, reference_no, authorization)
     proposal = db.get(ResolutionProposal, grievance.id)
     if proposal is None:
@@ -880,9 +1243,11 @@ def confirm_proposed_resolution(
 @app.post("/intake/tickets/{reference_no}/resolution/dispute")
 def dispute_proposed_resolution(
     reference_no: str,
+    http_request: Request,
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
+    _enforce_intake_rate(db, http_request, authorization)
     grievance, _ = _authorized_ticket(db, reference_no, authorization)
     proposal = db.get(ResolutionProposal, grievance.id)
     if proposal is None:
@@ -918,11 +1283,59 @@ def dispute_proposed_resolution(
 
 
 @app.post("/officer/auth/login")
-def officer_login(request: OfficerLoginRequest, db: Session = Depends(get_db)):
-    user = authenticate_user(db, request.username, request.password)
+def officer_login(
+    payload: OfficerLoginRequest,
+    http_request: Request,
+    db: Session = Depends(get_db),
+):
+    try:
+        enforce_rate_limit(
+            db,
+            http_request,
+            scope="officer-login",
+            account=normalize_username(payload.username),
+            ip_limit=20,
+            account_limit=10,
+            window_seconds=60,
+        )
+    except HTTPException as error:
+        if error.status_code == 429:
+            _audit_auth_event(
+                db,
+                "OFFICER_LOGIN_RATE_LIMITED",
+                actor="OFFICER_LOGIN",
+                reason="Officer login rate limit exceeded.",
+            )
+            db.commit()
+        raise
+
+    locked = login_is_locked(db, payload.username)
+    user = None if locked else authenticate_user(db, payload.username, payload.password)
     if user is None:
+        if not locked:
+            record_login_failure(db, payload.username)
+        _audit_auth_event(
+            db,
+            "OFFICER_LOGIN_FAILED",
+            actor="OFFICER_LOGIN",
+            reason="Officer login failed or account is temporarily locked.",
+        )
+        db.commit()
         raise HTTPException(status_code=401, detail="Invalid username or password.")
+    throttle_key = hashlib.sha256(
+        normalize_username(payload.username).encode("utf-8")
+    ).hexdigest()
+    throttle = db.get(LoginThrottle, throttle_key)
+    if throttle is not None:
+        throttle.failed_attempts = 0
+        throttle.locked_until = None
     token, expires_at = create_login_session(db, user)
+    _audit_auth_event(
+        db,
+        "OFFICER_LOGIN_SUCCEEDED",
+        actor=user.username,
+        reason="Officer login succeeded.",
+    )
     db.commit()
     return {
         "access_token": token,
@@ -973,6 +1386,9 @@ def officer_queue(
         if grievance.sensitive and user.role != "supervisor":
             summary = "Sensitive complaint; supervisor review required."
             summary_label = "Restricted"
+        elif grievance.identity_hiding:
+            summary = "Citizen identity is hidden for this complaint."
+            summary_label = "Identity hidden"
         else:
             summary_source = (
                 (access.description or access.english_text)
@@ -1037,6 +1453,15 @@ def officer_case_detail(
             "Supervisor accessed the original text of a sensitive case.",
         )
         db.commit()
+    elif grievance.identity_hiding:
+        write_action_audit(
+            db,
+            user.username,
+            "IDENTITY_HIDDEN_CASE_VIEWED",
+            grievance.reference_no,
+            "Officer accessed a case with identity hiding enabled.",
+        )
+        db.commit()
 
     access = db.get(TicketAccess, grievance.id)
     category = db.get(Category, grievance.category_id) if grievance.category_id else None
@@ -1066,12 +1491,15 @@ def officer_case_detail(
     return {
         "reference_no": grievance.reference_no,
         "status": grievance.status,
-        "original_text": grievance.original_text,
+        "original_text": (
+            "Citizen identity and complaint details are hidden."
+            if grievance.identity_hiding else grievance.original_text
+        ),
         "language": grievance.language,
         "category_id": grievance.category_id,
         "sensitive": grievance.sensitive,
         "identity_hiding": grievance.identity_hiding,
-        "location": grievance.location,
+        "location": None if grievance.identity_hiding else grievance.location,
         "confidence": access.confidence if access else None,
         "policy_decision": access.policy_decision if access else "HUMAN_REVIEW",
         "policy_gate_reason": (
@@ -1100,7 +1528,10 @@ def officer_case_detail(
             ).all()
         ],
         "resolution": {
-            "proposal_text": proposal.proposal_text,
+            "proposal_text": (
+                "Resolution text hidden because identity protection applies."
+                if grievance.identity_hiding else proposal.proposal_text
+            ),
             "citizen_decision": proposal.citizen_decision,
             "revision": proposal.revision,
         } if proposal else None,
@@ -1150,7 +1581,10 @@ def officer_case_detail(
             {
                 "actor": row.actor,
                 "action": row.action,
-                "reasoning": row.reasoning,
+                "reasoning": (
+                    "Audit details hidden because identity protection applies."
+                    if grievance.identity_hiding else row.reasoning
+                ),
                 "timestamp": row.timestamp,
             }
             for row in audit_rows
@@ -1236,10 +1670,15 @@ def similar_historical_cases(
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
-    if grievance.sensitive:
+    if grievance.sensitive or grievance.identity_hiding:
+        message = (
+            "No similar case: sensitive complaints are excluded from case memory."
+            if grievance.sensitive
+            else "No similar case: identity-protected complaints are excluded."
+        )
         return {
             "matches": [],
-            "message": "No similar case: sensitive complaints are excluded from case memory.",
+            "message": message,
         }
     if not grievance.category_id:
         return {"matches": [], "message": "No similar case: category is unavailable."}

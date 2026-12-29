@@ -29,18 +29,43 @@ class ImportFailed(Exception):
     pass
 
 
+MAX_CSV_FILE_BYTES = 10 * 1024 * 1024
+MAX_CSV_ROWS = 50_000
+MAX_CSV_FIELD_SIZE = 10_000
+
+
 def read_csv(folder: Path, name: str) -> list[dict]:
     pattern, required = FILES[name]
     matches = sorted(folder.glob(pattern))
     if len(matches) != 1:
         raise ImportFailed(f"Need exactly one file like {pattern}, found {len(matches)}")
+    if matches[0].stat().st_size > MAX_CSV_FILE_BYTES:
+        raise ImportFailed(
+            f"{matches[0].name} exceeds the {MAX_CSV_FILE_BYTES}-byte import limit"
+        )
     # utf-8-sig removes the byte-order mark present in the official files
-    with matches[0].open(encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        missing = required - set(reader.fieldnames or [])
-        if missing:
-            raise ImportFailed(f"{matches[0].name}: missing columns {sorted(missing)}")
-        rows = [{k: (v or "").strip() for k, v in r.items() if k} for r in reader]
+    csv.field_size_limit(MAX_CSV_FIELD_SIZE)
+    try:
+        with matches[0].open(encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            missing = required - set(reader.fieldnames or [])
+            if missing:
+                raise ImportFailed(f"{matches[0].name}: missing columns {sorted(missing)}")
+            rows = []
+            for row_number, row in enumerate(reader, start=1):
+                if row_number > MAX_CSV_ROWS:
+                    raise ImportFailed(
+                        f"{matches[0].name} exceeds the {MAX_CSV_ROWS}-row import limit"
+                    )
+                if None in row or any(
+                    len(value or "") > MAX_CSV_FIELD_SIZE for value in row.values()
+                ):
+                    raise ImportFailed(
+                        f"{matches[0].name}: row {row_number} contains an oversized field"
+                    )
+                rows.append({k: (v or "").strip() for k, v in row.items() if k})
+    except csv.Error as error:
+        raise ImportFailed(f"{matches[0].name}: invalid or oversized CSV field") from error
     if not rows and name != "history":
         raise ImportFailed(f"{matches[0].name} has no rows")
     return rows

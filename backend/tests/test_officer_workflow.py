@@ -27,8 +27,8 @@ from app.db.models import (
 from app.main import app
 
 _COMPLAINT = "The water supply is broken."
-_OFFICER_PASSWORD = "officer-test-password"
-_SUPERVISOR_PASSWORD = "supervisor-test-password"
+_OFFICER_PASSWORD = "Officer-Test-Password-21!"
+_SUPERVISOR_PASSWORD = "Supervisor-Test-Password-21!"
 
 
 class FakeLLM:
@@ -256,7 +256,14 @@ def test_sensitive_case_requires_supervisor_and_view_is_audited(workflow_factory
             f"/officer/cases/{reference}", headers=supervisor_headers
         )
         assert viewed.status_code == 200
-        assert viewed.json()["original_text"] == _COMPLAINT
+        assert viewed.json()["original_text"] == (
+            "Citizen identity and complaint details are hidden."
+        )
+        assert viewed.json()["location"] is None
+        assert _COMPLAINT not in viewed.text
+        queue = client.get("/officer/cases", headers=supervisor_headers)
+        case = next(row for row in queue.json() if row["reference_no"] == reference)
+        assert case["summary_label"] == "Identity hidden"
         with Session(engine) as session:
             view_events = session.scalars(
                 select(AuditLog).where(AuditLog.action == "SENSITIVE_CASE_VIEWED")

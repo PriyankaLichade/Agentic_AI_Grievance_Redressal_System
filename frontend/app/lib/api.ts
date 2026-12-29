@@ -65,6 +65,14 @@ export type OfficerSession = {
   role: "officer" | "supervisor";
 };
 
+export type CitizenOtpResponse = {
+  challenge_id: string;
+  expires_in_seconds: number;
+  message: string;
+  development_code?: string;
+  development_only?: boolean;
+};
+
 export type OfficerCase = {
   reference_no: string;
   summary: string;
@@ -221,11 +229,34 @@ async function request<T>(
 }
 
 export const api = {
-  startDraft: (text: string, language: string) =>
+  requestCitizenOtp: (identifier: string, purpose: "login" | "recovery") =>
+    request<CitizenOtpResponse>("/citizen/auth/request-otp", {
+      method: "POST",
+      body: JSON.stringify({ identifier, purpose }),
+    }),
+  verifyCitizenOtp: (
+    identifier: string,
+    challengeId: string,
+    code: string,
+    purpose: "login" | "recovery",
+  ) =>
+    request<{ access_token: string; token_type: string; expires_at: string }>(
+      "/citizen/auth/verify-otp",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          identifier,
+          challenge_id: challengeId,
+          code,
+          purpose,
+        }),
+      },
+    ),
+  startDraft: (text: string, language: string, citizenToken?: string) =>
     request<StartDraftResponse>("/intake/drafts", {
       method: "POST",
       body: JSON.stringify({ text, language }),
-    }),
+    }, citizenToken),
   reply: (draftId: string, token: string, text: string) =>
     request<{ draft: Draft }>(
       `/intake/drafts/${encodeURIComponent(draftId)}/reply`,

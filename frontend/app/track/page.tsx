@@ -11,10 +11,17 @@ export default function TrackPage() {
   const [ticket, setTicket] = useState<TicketStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [recovering, setRecovering] = useState(false);
+  const [recoveryIdentifier, setRecoveryIdentifier] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const [recoveryChallenge, setRecoveryChallenge] = useState("");
+  const [developmentCode, setDevelopmentCode] = useState("");
 
   useEffect(() => {
     const queryReference = new URLSearchParams(window.location.search).get("reference");
     const saved = sessionStorage.getItem("district-grievance-ticket");
+    const citizenSession = sessionStorage.getItem("district-grievance-citizen");
+    if (citizenSession) setToken(citizenSession);
     if (queryReference) setReference(queryReference);
     if (saved) {
       const value = JSON.parse(saved) as { reference: string; token: string };
@@ -22,6 +29,45 @@ export default function TrackPage() {
       setToken(value.token);
     }
   }, []);
+
+  async function requestRecoveryCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.requestCitizenOtp(recoveryIdentifier, "recovery");
+      setRecoveryChallenge(result.challenge_id);
+      setDevelopmentCode(result.development_code ?? "");
+      setRecoveryCode(result.development_code ?? "");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function verifyRecoveryCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!recoveryChallenge) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.verifyCitizenOtp(
+        recoveryIdentifier,
+        recoveryChallenge,
+        recoveryCode,
+        "recovery",
+      );
+      setToken(result.access_token);
+      setRecoveryChallenge("");
+      setRecovering(false);
+      setDevelopmentCode("");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function findTicket(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -109,6 +155,69 @@ export default function TrackPage() {
             {busy ? "Checking…" : "Check status"}
           </button>
         </form>
+
+        <section className="mt-6 border-t border-slate-200 pt-5">
+          <button
+            className="text-sm font-semibold text-emerald-800 underline"
+            onClick={() => setRecovering((value) => !value)}
+            type="button"
+          >
+            {recovering ? "Use tracking token instead" : "Recover access with a one-time code"}
+          </button>
+          {recovering && (
+            <form
+              className="mt-4 space-y-4"
+              onSubmit={recoveryChallenge ? verifyRecoveryCode : requestRecoveryCode}
+            >
+              {!recoveryChallenge ? (
+                <label className="block text-sm font-semibold" htmlFor="recovery-identifier">
+                  Email or phone number used for this grievance
+                  <input
+                    autoComplete="email"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-3 font-normal"
+                    id="recovery-identifier"
+                    maxLength={254}
+                    onChange={(event) => setRecoveryIdentifier(event.target.value)}
+                    required
+                    value={recoveryIdentifier}
+                  />
+                </label>
+              ) : (
+                <>
+                  <label className="block text-sm font-semibold" htmlFor="recovery-code">
+                    One-time code
+                    <input
+                      autoComplete="one-time-code"
+                      className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-3 font-normal"
+                      id="recovery-code"
+                      inputMode="numeric"
+                      maxLength={6}
+                      onChange={(event) => setRecoveryCode(event.target.value)}
+                      required
+                      value={recoveryCode}
+                    />
+                  </label>
+                  {developmentCode && (
+                    <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">
+                      Development-only OTP: <strong>{developmentCode}</strong>
+                    </p>
+                  )}
+                </>
+              )}
+              <button
+                className="rounded-xl bg-emerald-800 px-4 py-3 font-semibold text-white disabled:opacity-50"
+                disabled={busy || (Boolean(recoveryChallenge) && recoveryCode.length !== 6)}
+                type="submit"
+              >
+                {busy
+                  ? "Please wait…"
+                  : recoveryChallenge
+                    ? "Verify code"
+                    : "Send recovery code"}
+              </button>
+            </form>
+          )}
+        </section>
 
         {error && (
           <p aria-live="polite" className="mt-4 rounded-xl bg-red-50 p-3 text-sm text-red-800">

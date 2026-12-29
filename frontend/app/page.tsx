@@ -9,6 +9,7 @@ type ChatMessage = { role: "citizen" | "assistant"; text: string };
 type SavedDraft = { token: string; draft: Draft; messages: ChatMessage[] };
 
 const STORAGE_KEY = "district-grievance-draft";
+const CITIZEN_SESSION_KEY = "district-grievance-citizen";
 
 export default function HomePage() {
   const [language, setLanguage] = useState("English");
@@ -23,9 +24,15 @@ export default function HomePage() {
   const [ticket, setTicket] = useState<{ reference: string; token: string } | null>(
     null,
   );
+  const [citizenToken, setCitizenToken] = useState("");
+  const [citizenIdentifier, setCitizenIdentifier] = useState("");
+  const [otpCode, setOtpCode] = useState("");
+  const [otpChallenge, setOtpChallenge] = useState("");
+  const [developmentCode, setDevelopmentCode] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    setCitizenToken(sessionStorage.getItem(CITIZEN_SESSION_KEY) ?? "");
     const saved = sessionStorage.getItem(STORAGE_KEY);
     if (saved) {
       const value = JSON.parse(saved) as SavedDraft;
@@ -39,6 +46,45 @@ export default function HomePage() {
       setTicket(value);
     }
   }, []);
+
+  async function requestCitizenCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.requestCitizenOtp(citizenIdentifier, "login");
+      setOtpChallenge(result.challenge_id);
+      setDevelopmentCode(result.development_code ?? "");
+      setOtpCode(result.development_code ?? "");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function verifyCitizenCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!otpChallenge) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.verifyCitizenOtp(
+        citizenIdentifier,
+        otpChallenge,
+        otpCode,
+        "login",
+      );
+      sessionStorage.setItem(CITIZEN_SESSION_KEY, result.access_token);
+      setCitizenToken(result.access_token);
+      setOtpChallenge("");
+      setDevelopmentCode("");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   useEffect(() => {
     scrollRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -62,7 +108,7 @@ export default function HomePage() {
     setError("");
     try {
       if (!draft) {
-        const result = await api.startDraft(message, language);
+        const result = await api.startDraft(message, language, citizenToken);
         const nextMessages: ChatMessage[] = [{ role: "citizen", text: message }];
         if (result.draft.question) {
           nextMessages.push({ role: "assistant", text: result.draft.question });
@@ -187,6 +233,82 @@ export default function HomePage() {
     draft?.llm_failed
       ? messages.filter((message) => message.role !== "assistant")
       : messages;
+
+  if (!citizenToken) {
+    return (
+      <main className="mx-auto min-h-screen w-full max-w-2xl px-4 py-8 sm:px-6 sm:py-14">
+        <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-8">
+          <p className="text-sm font-semibold uppercase tracking-wide text-emerald-800">
+            District grievance support
+          </p>
+          <h1 className="mt-2 text-2xl font-bold">Verify your contact to continue</h1>
+          <p className="mt-2 text-sm leading-6 text-slate-600">
+            We use a one-time code to protect access to your grievance. Your
+            contact detail is not shown in the grievance dashboard.
+          </p>
+          {!otpChallenge ? (
+            <form className="mt-6 space-y-4" onSubmit={requestCitizenCode}>
+              <label className="block text-sm font-semibold" htmlFor="citizen-identifier">
+                Email or phone number
+                <input
+                  autoComplete="email"
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-3 font-normal"
+                  id="citizen-identifier"
+                  maxLength={254}
+                  onChange={(event) => setCitizenIdentifier(event.target.value)}
+                  required
+                  value={citizenIdentifier}
+                />
+              </label>
+              <button
+                className="rounded-xl bg-emerald-800 px-4 py-3 font-semibold text-white disabled:opacity-50"
+                disabled={busy}
+                type="submit"
+              >
+                {busy ? "Sending…" : "Send one-time code"}
+              </button>
+            </form>
+          ) : (
+            <form className="mt-6 space-y-4" onSubmit={verifyCitizenCode}>
+              <label className="block text-sm font-semibold" htmlFor="citizen-otp">
+                One-time code
+                <input
+                  autoComplete="one-time-code"
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-3 font-normal"
+                  id="citizen-otp"
+                  inputMode="numeric"
+                  maxLength={6}
+                  onChange={(event) => setOtpCode(event.target.value)}
+                  required
+                  value={otpCode}
+                />
+              </label>
+              {developmentCode && (
+                <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">
+                  Development-only OTP: <strong>{developmentCode}</strong>
+                </p>
+              )}
+              <button
+                className="rounded-xl bg-emerald-800 px-4 py-3 font-semibold text-white disabled:opacity-50"
+                disabled={busy || otpCode.length !== 6}
+                type="submit"
+              >
+                {busy ? "Verifying…" : "Verify and continue"}
+              </button>
+            </form>
+          )}
+          {error && (
+            <p aria-live="polite" className="mt-4 rounded-xl bg-red-50 p-3 text-sm text-red-800">
+              {error}
+            </p>
+          )}
+          <Link className="mt-6 inline-block text-sm font-semibold text-emerald-800 underline" href="/track">
+            Recover access to an existing grievance
+          </Link>
+        </section>
+      </main>
+    );
+  }
 
   return (
     <main className="mx-auto flex min-h-screen w-full max-w-3xl flex-col px-4 py-5 sm:px-6 sm:py-10">

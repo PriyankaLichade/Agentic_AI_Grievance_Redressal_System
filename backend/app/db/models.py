@@ -128,6 +128,7 @@ class IntakeDraft(Base):
     __tablename__ = "intake_drafts"
     id: Mapped[str] = mapped_column(String, primary_key=True)
     access_token_hash: Mapped[str] = mapped_column(String)
+    citizen_identifier_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     original_text: Mapped[str] = mapped_column(Text)
     current_text: Mapped[str] = mapped_column(Text)
     preferred_language: Mapped[str] = mapped_column(String, default="")
@@ -171,6 +172,7 @@ class TicketAccess(Base):
     __tablename__ = "ticket_access"
     ticket_id: Mapped[int] = mapped_column(ForeignKey("grievances.id"), primary_key=True)
     access_token_hash: Mapped[str] = mapped_column(String)
+    citizen_identifier_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     english_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     urgency: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -202,6 +204,43 @@ class OfficerLoginSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class CitizenOtpChallenge(Base):
+    __tablename__ = "citizen_otp_challenges"
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    identifier_hash: Mapped[str] = mapped_column(String, index=True)
+    purpose: Mapped[str] = mapped_column(String)
+    code_hash: Mapped[str] = mapped_column(String)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class CitizenLoginSession(Base):
+    __tablename__ = "citizen_login_sessions"
+    token_hash: Mapped[str] = mapped_column(String, primary_key=True)
+    identifier_hash: Mapped[str] = mapped_column(String, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class LoginThrottle(Base):
+    __tablename__ = "login_throttles"
+    account_hash: Mapped[str] = mapped_column(String, primary_key=True)
+    failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    window_started_at: Mapped[float] = mapped_column(Float)
+    locked_until: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class RateLimitBucket(Base):
+    __tablename__ = "rate_limit_buckets"
+    bucket_key: Mapped[str] = mapped_column(String, primary_key=True)
+    window_started_at: Mapped[float] = mapped_column(Float)
+    hits: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class CaseAssignment(Base):
