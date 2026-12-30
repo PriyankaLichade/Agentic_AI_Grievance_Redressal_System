@@ -175,6 +175,21 @@ class IntakeDraft(Base):
     )
 
 
+class IntakeDraftDetails(Base):
+    __tablename__ = "intake_draft_details"
+    draft_id: Mapped[str] = mapped_column(
+        ForeignKey("intake_drafts.id", ondelete="CASCADE"), primary_key=True
+    )
+    structured_data: Mapped[dict] = mapped_column(JSON, default=dict)
+    field_attempts: Mapped[dict] = mapped_column(JSON, default=dict)
+    confirmed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, onupdate=now
+    )
+
+
 class CitizenDraftOwnership(Base):
     __tablename__ = "citizen_draft_ownership"
     draft_id: Mapped[str] = mapped_column(
@@ -194,6 +209,22 @@ class CitizenComplaintOwnership(Base):
     user_id: Mapped[int] = mapped_column(
         ForeignKey("citizen_users.id", ondelete="CASCADE"), index=True
     )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class ComplaintAttachment(Base):
+    __tablename__ = "complaint_attachments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(
+        ForeignKey("grievances.id", ondelete="CASCADE"), index=True
+    )
+    uploaded_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("citizen_users.id"), index=True
+    )
+    original_filename: Mapped[str] = mapped_column(String(255))
+    media_type: Mapped[str] = mapped_column(String(100))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    storage_key: Mapped[str] = mapped_column(String(64), unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

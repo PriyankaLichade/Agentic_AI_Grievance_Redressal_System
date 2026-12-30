@@ -10,9 +10,11 @@ The FastAPI application is in `backend/app/main.py`; OpenAPI is provided by Fast
 | `GET /categories`, `GET /departments` | Configured categories/departments | Public |
 | `POST /policy/evaluate` | Policy dry run and audit | Public request; stores audit |
 | `POST /intake/drafts` | Start conversational draft | Returns private draft token |
+| `GET /intake/drafts/{draft_id}` | Retrieve a private draft and structured details | Draft token |
 | `POST /intake/drafts/{draft_id}/reply` | Add intake detail | Draft token |
 | `PUT /intake/drafts/{draft_id}` | Edit draft | Draft token |
 | `POST /intake/drafts/{draft_id}/confirm` | Confirm complaint and create reference | Draft token |
+| `POST /api/intake/voice` | Transcribe an in-memory audio recording | Multipart audio; Groq Whisper credential |
 | `POST /intake/drafts/{draft_id}/cancel` | Cancel draft | Draft token |
 | `GET /intake/tickets/{reference_no}/track` | Private tracking | Ticket capability token |
 | `POST /intake/tickets/{reference_no}/resolution/confirm` | Confirm proposal | Ticket token |

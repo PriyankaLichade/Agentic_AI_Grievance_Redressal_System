@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="720" viewBox="0 0 1000 720">
+  <rect width="1000" height="720" fill="#f8fafc"/>
+  <text x="58" y="55" font-family="Arial,sans-serif" font-size="15" font-weight="700" letter-spacing="2" fill="#065f46">AI REDRESSABLE INTELLIGENCE SYSTEM</text>
+  <text x="58" y="96" font-family="Arial,sans-serif" font-size="32" font-weight="700" fill="#0f172a">How can we help?</text>
+  <g font-family="Arial,sans-serif" font-size="14" font-weight="600" fill="#065f46">
+    <text x="605" y="62">Citizen account</text><text x="735" y="62">Track a report</text><text x="857" y="62">Officer sign in</text>
+  </g>
+  <rect x="50" y="130" width="900" height="490" rx="26" fill="#fff" stroke="#d1fae5" stroke-width="2"/>
+  <text x="85" y="172" font-family="Arial,sans-serif" font-size="17" font-weight="700" fill="#0f172a">Private intake chat</text>
+  <text x="85" y="194" font-family="Arial,sans-serif" font-size="13" fill="#64748b">Your report is not submitted until you confirm.</text>
+  <rect x="804" y="151" width="115" height="40" rx="9" fill="#fff" stroke="#cbd5e1"/>
+  <text x="825" y="176" font-family="Arial,sans-serif" font-size="14" fill="#334155">English</text>
+  <path d="m899 168 6 6 6-6" fill="none" stroke="#334155" stroke-width="2"/>
+  <line x1="50" y1="214" x2="950" y2="214" stroke="#f1f5f9"/>
+  <rect x="82" y="245" width="595" height="82" rx="18" fill="#ecfdf5"/>
+  <text x="105" y="275" font-family="Arial,sans-serif" font-size="15" fill="#334155">Describe the issue in your own words.</text>
+  <text x="105" y="301" font-family="Arial,sans-serif" font-size="15" fill="#334155">Use English, Hindi, Marathi, or romanised text.</text>
+  <rect x="80" y="545" width="660" height="53" rx="12" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="102" y="577" font-family="Arial,sans-serif" font-size="14" fill="#94a3b8">Describe the issue</text>
+  <rect x="754" y="545" width="94" height="53" rx="12" fill="#fff" stroke="#065f46" stroke-width="1.5"/>
+  <text x="769" y="577" font-family="Arial,sans-serif" font-size="14" font-weight="600" fill="#065f46">Use voice</text>
+  <rect x="862" y="545" width="66" height="53" rx="12" fill="#065f46"/>
+  <text x="876" y="577" font-family="Arial,sans-serif" font-size="14" font-weight="600" fill="#fff">Send</text>
+  <text x="82" y="618" font-family="Arial,sans-serif" font-size="12" fill="#64748b">Voice dictation uses your browser speech service. Review before sending.</text>
+  <rect x="50" y="646" width="900" height="46" rx="14" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="72" y="675" font-family="Arial,sans-serif" font-size="14" fill="#7c2d12">Draft review and confirmation appear here after the complaint is described.</text>
+</svg>

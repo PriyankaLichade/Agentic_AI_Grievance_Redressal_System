@@ -16,6 +16,7 @@ export default function CitizenAccountPage() {
   const [displayName, setDisplayName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [uploadingReference, setUploadingReference] = useState("");
 
   async function loadAccount(token: string, user?: CitizenUser, expiresAt = "") {
     const [currentUser, currentComplaints] = await Promise.all([
@@ -82,6 +83,35 @@ export default function CitizenAccountPage() {
     }
   }
 
+  async function uploadEvidence(referenceNo: string, file?: File) {
+    if (!session || !file) return;
+    setUploadingReference(referenceNo);
+    setError("");
+    try {
+      await api.uploadComplaintAttachment(referenceNo, session.access_token, file);
+      await loadAccount(session.access_token, session.user, session.expires_at);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Upload failed.");
+    } finally {
+      setUploadingReference("");
+    }
+  }
+
+  async function downloadEvidence(referenceNo: string, attachmentId: number, filename: string) {
+    if (!session) return;
+    try {
+      const blob = await api.downloadCitizenAttachment(referenceNo, attachmentId, session.access_token);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Download failed.");
+    }
+  }
+
   return (
     <main className="mx-auto min-h-screen w-full max-w-4xl px-4 py-8 sm:px-6">
       <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
@@ -108,6 +138,7 @@ export default function CitizenAccountPage() {
             </button>
           </div>
           <h2 className="mt-8 text-lg font-semibold">Your complaints</h2>
+          {error && <p className="mt-3 rounded-lg bg-rose-50 p-3 text-sm text-rose-800" role="alert">{error}</p>}
           {complaints.length === 0 ? (
             <p className="mt-3 rounded-xl bg-slate-50 p-4 text-sm text-slate-600">No complaints are linked to this account yet.</p>
           ) : (
@@ -139,7 +170,28 @@ export default function CitizenAccountPage() {
                         ))}
                       </ol>
                     )}
-                  </details>                </li>
+                  </details>
+                  <section className="mt-3 rounded-lg border border-slate-200 p-3" aria-label="Complaint evidence">
+                    <h3 className="text-sm font-semibold">Evidence files</h3>
+                    {complaint.attachments.length > 0 && (
+                      <ul className="mt-2 space-y-1 text-sm">
+                        {complaint.attachments.map((attachment) => (
+                          <li key={attachment.id}>
+                            <button className="text-emerald-900 underline" onClick={() => void downloadEvidence(complaint.reference_no, attachment.id, attachment.filename)} type="button">
+                              {attachment.filename}
+                            </button>
+                            <span className="ml-2 text-xs text-slate-500">{(attachment.size_bytes / 1024).toFixed(0)} KB</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <label className="mt-2 block text-xs text-slate-600">
+                      Add a PDF, JPEG, or PNG (up to 8 MB)
+                      <input accept="application/pdf,image/jpeg,image/png" className="mt-1 block max-w-full text-sm" disabled={uploadingReference === complaint.reference_no} onChange={(event) => { void uploadEvidence(complaint.reference_no, event.target.files?.[0]); event.currentTarget.value = ""; }} type="file" />
+                    </label>
+                    {uploadingReference === complaint.reference_no && <p className="mt-1 text-xs text-slate-500">Uploading evidence…</p>}
+                  </section>
+                </li>
               ))}
             </ul>
           )}

@@ -78,6 +78,45 @@ def test_client_uses_configured_groq_provider_first(monkeypatch):
     assert "api.groq.com" in requested_urls[0]
 
 
+def test_invalid_groq_response_falls_back_to_gemini(monkeypatch):
+    monkeypatch.setattr(llm_module.config, "LLM_PROVIDER_ORDER", ("groq", "gemini"))
+    monkeypatch.setenv("GROQ_API_KEY", "groq-test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    requested_urls = []
+
+    def handler(request):
+        requested_urls.append(str(request.url))
+        if "api.groq.com" in str(request.url):
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "{}"}}],
+            })
+        return httpx.Response(200, json={
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": (
+                            '{"danger_detected": false, "risk_evidence": null, '
+                            '"sensitive_matter_detected": false, '
+                            '"sensitive_evidence": null}'
+                        ),
+                    }],
+                },
+            }],
+        })
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler), timeout=2)
+    llm = LLMClient(http_client=http_client)
+    try:
+        result = llm.generate_json("safe prompt", SafetyAssessment)
+    finally:
+        http_client.close()
+
+    assert result.danger_detected is False
+    assert len(requested_urls) == 2
+    assert "api.groq.com" in requested_urls[0]
+    assert "generativelanguage.googleapis.com" in requested_urls[1]
+
+
 def test_llm_reports_missing_provider_keys(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)

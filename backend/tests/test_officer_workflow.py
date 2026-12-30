@@ -431,17 +431,16 @@ def test_five_same_confirmed_complaints_keep_five_tickets_and_group_once(
     workflow_factory,
     monkeypatch,
 ):
+    from app import main as main_module
     from app.agents import intake as intake_module
 
-    monkeypatch.setattr(
-        intake_module,
-        "_verified_location",
-        lambda *_args, **_kwargs: {
-            "value": "Invented Ward 9",
-            "verified": True,
-            "status": "verified",
-        },
-    )
+    verified_location = lambda *_args, **_kwargs: {
+        "value": "Invented Ward 9",
+        "verified": True,
+        "status": "verified",
+    }
+    monkeypatch.setattr(intake_module, "_verified_location", verified_location)
+    monkeypatch.setattr(main_module, "_verified_location", verified_location)
     adapter = RecordingAdapter()
     with workflow_factory(adapter=adapter) as (client, engine, _):
         references = [submit_ticket(client)[0] for _ in range(5)]

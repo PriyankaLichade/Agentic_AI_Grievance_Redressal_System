@@ -14,7 +14,7 @@ except ImportError:
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql+psycopg://grievance:grievance@localhost:5433/grievance",
+    "postgresql+psycopg://grievance:grievance@127.0.0.1:5433/grievance",
 )
 engine = create_engine(DATABASE_URL)
 install_audit_append_only(engine)

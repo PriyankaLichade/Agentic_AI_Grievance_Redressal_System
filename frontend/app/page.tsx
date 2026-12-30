@@ -11,7 +11,7 @@ type SavedDraft = { token: string; draft: Draft; messages: ChatMessage[] };
 const STORAGE_KEY = "district-grievance-draft";
 
 export default function HomePage() {
-  const [language, setLanguage] = useState("English");
+  const [language, setLanguage] = useState("Auto detect");
   const [text, setText] = useState("");
   const [draft, setDraft] = useState<Draft | null>(null);
   const [draftToken, setDraftToken] = useState("");
@@ -19,30 +19,71 @@ export default function HomePage() {
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
+  const [audioUrl, setAudioUrl] = useState("");
+  const [transcriptNote, setTranscriptNote] = useState("");
+  const [voiceError, setVoiceError] = useState("");
   const [error, setError] = useState("");
   const [ticket, setTicket] = useState<{ reference: string; token: string } | null>(
     null,
   );
   const scrollRef = useRef<HTMLDivElement>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
 
   useEffect(() => {
+    let cancelled = false;
     const saved = sessionStorage.getItem(STORAGE_KEY);
     if (saved) {
-      const value = JSON.parse(saved) as SavedDraft;
-      setDraft(value.draft);
-      setDraftToken(value.token);
-      setMessages(value.messages);
+      try {
+        const value = JSON.parse(saved) as SavedDraft;
+        setDraft(value.draft);
+        setDraftToken(value.token);
+        setMessages(value.messages);
+        void api.getDraft(value.draft.draft_id, value.token)
+          .then((response) => {
+            if (cancelled) return;
+            setDraft(response.draft);
+          })
+          .catch((requestError) => {
+            if (!cancelled) {
+              setError(
+                requestError instanceof Error
+                  ? requestError.message
+                  : "The saved draft could not be refreshed.",
+              );
+            }
+          });
+      } catch {
+        sessionStorage.removeItem(STORAGE_KEY);
+        setError("The saved draft was invalid and has been cleared.");
+      }
     }
     const savedTicket = sessionStorage.getItem("district-grievance-ticket");
     if (savedTicket) {
-      const value = JSON.parse(savedTicket) as { reference: string; token: string };
-      setTicket(value);
+      try {
+        const value = JSON.parse(savedTicket) as { reference: string; token: string };
+        setTicket(value);
+      } catch {
+        sessionStorage.removeItem("district-grievance-ticket");
+      }
     }
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
     scrollRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, draft?.question]);
+
+  useEffect(() => () => {
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+  }, [audioUrl]);
 
   function saveDraft(nextDraft: Draft, token = draftToken, nextMessages = messages) {
     setDraft(nextDraft);
@@ -52,6 +93,93 @@ export default function HomePage() {
       STORAGE_KEY,
       JSON.stringify({ draft: nextDraft, token, messages: nextMessages }),
     );
+  }
+
+  async function startRecording() {
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      setVoiceError("Audio recording is not supported in this browser. Please type your complaint.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const options = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? { mimeType: "audio/webm;codecs=opus" }
+        : undefined;
+      const recorder = new MediaRecorder(stream, options);
+      recorderRef.current = recorder;
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) audioChunksRef.current.push(event.data);
+      };
+      recorder.onerror = () => {
+        setVoiceError("Recording failed. Check microphone access and try again.");
+        mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        setRecording(false);
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(audioChunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        setAudioBlob(blob);
+        setAudioUrl(URL.createObjectURL(blob));
+        mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        setRecording(false);
+      };
+      setVoiceError("");
+      setTranscriptNote("");
+      setAudioBlob(null);
+      setAudioUrl("");
+      recorder.start();
+      setRecording(true);
+    } catch (recordingError) {
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+      const denied = recordingError instanceof DOMException
+        && recordingError.name === "NotAllowedError";
+      setVoiceError(denied
+        ? "Microphone access was denied. Allow microphone access for this site and try again."
+        : "Could not start recording. Connect a microphone and check browser permissions.");
+      setRecording(false);
+    }
+  }
+
+  function stopRecording() {
+    if (recorderRef.current?.state === "recording") recorderRef.current.stop();
+  }
+
+  async function transcribeRecording() {
+    if (!audioBlob || transcribing) return;
+    setTranscribing(true);
+    setVoiceError("");
+    try {
+      const result = await api.transcribeVoice(audioBlob, language);
+      if (language === "Auto detect" && result.language) {
+        const detected = result.language.toLowerCase();
+        if (detected.startsWith("mr")) setLanguage("Marathi");
+        else if (detected.startsWith("hi")) setLanguage("Hindi");
+        else if (detected.startsWith("en")) setLanguage("English");
+      }
+      if (result.confidence !== null && result.confidence < 0.6) {
+        setVoiceError("The transcription was unclear. Please re-record or type the complaint.");
+      } else {
+        setVoiceError("");
+      }
+      setText(result.transcript);
+      setTranscriptNote(
+        result.confidence === null
+          ? "Transcription confidence is not provided by the speech service. Review and edit the transcript before sending."
+          : `Detected language: ${result.language ?? "unknown"} · confidence: ${Math.round(result.confidence * 100)}%`,
+      );
+    } catch (requestError) {
+      setVoiceError(
+        requestError instanceof Error ? requestError.message : "Audio transcription could not be completed.",
+      );
+    } finally {
+      setTranscribing(false);
+    }
   }
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
@@ -268,6 +396,7 @@ export default function HomePage() {
               onChange={(event) => setLanguage(event.target.value)}
               value={language}
             >
+              <option>Auto detect</option>
               <option>English</option>
               <option>Hindi</option>
               <option>Marathi</option>
@@ -318,6 +447,14 @@ export default function HomePage() {
                 value={text}
               />
               <button
+                className={`rounded-xl border px-3 py-3 text-sm font-semibold ${recording ? "border-rose-700 bg-rose-50 text-rose-900" : "border-emerald-800 text-emerald-900"}`}
+                disabled={busy || transcribing}
+                onClick={recording ? stopRecording : startRecording}
+                type="button"
+              >
+                {recording ? "Stop recording" : "Record voice"}
+              </button>
+              <button
                 className="rounded-xl bg-emerald-800 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-900"
                 disabled={busy || !text.trim()}
                 type="submit"
@@ -325,6 +462,24 @@ export default function HomePage() {
                 {busy ? "Sending…" : "Send"}
               </button>
             </div>
+            {audioUrl && (
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <audio aria-label="Recorded complaint audio" controls src={audioUrl} />
+                <button
+                  className="rounded-lg border border-emerald-800 px-3 py-2 text-sm font-semibold text-emerald-900"
+                  disabled={transcribing}
+                  onClick={transcribeRecording}
+                  type="button"
+                >
+                  {transcribing ? "Transcribing…" : "Transcribe recording"}
+                </button>
+              </div>
+            )}
+            <p className="mt-2 text-xs text-slate-500">
+              Voice recordings are sent to the configured Whisper speech provider for transcription. Review the editable transcript before sending.
+            </p>
+            {transcriptNote && <p className="mt-2 text-sm text-slate-600">{transcriptNote}</p>}
+            {voiceError && <p className="mt-2 text-sm text-rose-800" role="alert">{voiceError}</p>}
           </form>
         )}
       </section>
@@ -387,19 +542,47 @@ export default function HomePage() {
               </div>
               <div className="rounded-xl bg-slate-50 p-3">
                 <dt className="font-semibold text-slate-600">Category</dt>
-                <dd className="mt-1">{draft.category_id ?? "No match — human review"}</dd>
+                <dd className="mt-1">
+                  {draft.structured_data.category_name
+                    ? `${draft.structured_data.category_name} (${draft.category_id})`
+                    : draft.category_id ?? "No match — human review"}
+                  {draft.structured_data.category_ids
+                    && draft.structured_data.category_ids.length > 1
+                    ? ` · Also relevant: ${draft.structured_data.category_ids.filter((id) => id !== draft.category_id).join(", ")}`
+                    : ""}
+                </dd>
               </div>
               <div className="rounded-xl bg-slate-50 p-3">
                 <dt className="font-semibold text-slate-600">Location</dt>
                 <dd className="mt-1">
                   {draft.location?.value ?? "Not provided"}
                   {draft.location?.status === "unverified" ? " · unverified" : ""}
+                  {draft.location?.taluka ? ` · ${draft.location.taluka} taluka` : ""}
                 </dd>
               </div>
               <div className="rounded-xl bg-slate-50 p-3">
                 <dt className="font-semibold text-slate-600">Urgency</dt>
                 <dd className="mt-1">{draft.urgency ?? "Not specified"}</dd>
+                {draft.structured_data.urgency_reason && (
+                  <dd className="mt-1 text-slate-600">{draft.structured_data.urgency_reason}</dd>
+                )}
               </div>
+              <div className="rounded-xl bg-slate-50 p-3">
+                <dt className="font-semibold text-slate-600">Incident date and time</dt>
+                <dd className="mt-1">
+                  {[
+                    draft.structured_data.incident_datetime?.date,
+                    draft.structured_data.incident_datetime?.time,
+                  ].filter(Boolean).join(" ") || "Not specified"}
+                  {draft.structured_data.incident_datetime?.approximate ? " (approximate)" : ""}
+                </dd>
+              </div>
+              {draft.missing_details.length > 0 && (
+                <div className="rounded-xl bg-amber-50 p-3 sm:col-span-2">
+                  <dt className="font-semibold text-amber-900">Details still missing</dt>
+                  <dd className="mt-1">{draft.missing_details.join(", ")}</dd>
+                </div>
+              )}
             </dl>
           )}
 

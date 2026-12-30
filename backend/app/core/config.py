@@ -72,7 +72,7 @@ SLA_AT_RISK_FRACTION = _read_unit_interval("SLA_AT_RISK_FRACTION", 0.8)
 RECURRENCE_WINDOW_DAYS = _read_positive_int("RECURRENCE_WINDOW_DAYS", 30)
 RECURRENCE_MIN_CASES = _read_positive_int("RECURRENCE_MIN_CASES", 3)
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-neon")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 MEMORY_EMBEDDING_MODEL = os.getenv(
     "MEMORY_EMBEDDING_MODEL", "intfloat/multilingual-e5-base"

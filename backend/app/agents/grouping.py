@@ -26,6 +26,10 @@ class GroupingRequest(GroupingSchema):
     category_id: str | None = None
     location: dict = Field(default_factory=dict)
     created_at: datetime
+    reported_incident_at: datetime | None = None
+    reported_incident_time_precision: Literal[
+        "unknown", "date", "approximate", "exact"
+    ] = "unknown"
     sensitive: bool
 
     @classmethod
@@ -37,6 +41,10 @@ class GroupingRequest(GroupingSchema):
             category_id=grievance.category_id,
             location=grievance.location or {},
             created_at=grievance.created_at,
+            reported_incident_at=grievance.reported_incident_at,
+            reported_incident_time_precision=(
+                grievance.reported_incident_time_precision
+            ),
             sensitive=grievance.sensitive,
         )
 
@@ -48,14 +56,22 @@ class GroupingResult(GroupingSchema):
         "GROUPED", "OFFICER_REVIEW", "SUGGESTED", "NEW_INCIDENT",
         "EXCLUDED_SENSITIVE",
     ]
+    match_type: Literal["EXACT", "SEMANTIC", "LEXICAL_FALLBACK", "NONE"]
     incident_id: int = Field(gt=0)
     matched_reference: str | None = None
-    score: float = Field(ge=0, le=1)
+    score: float = Field(
+        ge=0,
+        le=1,
+        description="Heuristic similarity score; not a calibrated probability.",
+    )
+    score_kind: Literal["HEURISTIC_SIMILARITY"] = "HEURISTIC_SIMILARITY"
     meaning_score: float = Field(ge=0, le=1)
     location_score: float = Field(ge=0, le=1)
     time_score: float = Field(ge=0, le=1)
     location_verified: bool
-    matching_mode: Literal["E5_EMBEDDING", "LEXICAL_FALLBACK", "SENSITIVE_EXCLUDED"]
+    matching_mode: Literal[
+        "E5_EMBEDDING", "LEXICAL_FALLBACK", "EXACT_TEXT", "SENSITIVE_EXCLUDED"
+    ]
     human_review_required: bool
     reason: str
     complaint_preserved: Literal[True] = True
@@ -80,6 +96,10 @@ class GroupingAgent:
         if (
             grievance.category_id != request.category_id
             or grievance.original_text != request.original_text
+            or grievance.location != request.location
+            or grievance.reported_incident_at != request.reported_incident_at
+            or grievance.reported_incident_time_precision
+            != request.reported_incident_time_precision
             or grievance.sensitive != request.sensitive
         ):
             raise ValueError("Grouping input does not match the stored grievance.")
@@ -100,6 +120,7 @@ class GroupingAgent:
             grievance_id=grievance.id,
             reference_no=grievance.reference_no,
             status=assessment.status,
+            match_type=assessment.match_type,
             incident_id=assessment.incident_id,
             matched_reference=matched.reference_no if matched else None,
             score=assessment.score,
@@ -109,6 +130,7 @@ class GroupingAgent:
             location_verified=assessment.location_verified,
             matching_mode=(
                 "SENSITIVE_EXCLUDED" if grievance.sensitive
+                else "EXACT_TEXT" if assessment.match_type == "EXACT"
                 else "LEXICAL_FALLBACK" if fallback or embedder is None
                 else "E5_EMBEDDING"
             ),
@@ -137,7 +159,7 @@ class GroupingAgent:
         embedder: EmbeddingProvider | None,
         embedding_error: str | None,
     ) -> DuplicateAssessment:
-        """Use the calibrated matcher and keep each grievance as its own row."""
+        """Use configured heuristic matching and preserve each grievance row."""
         return assess_duplicate(
             session,
             grievance,

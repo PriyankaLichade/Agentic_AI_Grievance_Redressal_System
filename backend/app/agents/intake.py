@@ -4,13 +4,15 @@ import logging
 import re
 import time
 import unicodedata
+from datetime import date, time as datetime_time
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core import config
+from app.core.intake_catalog import intake_field_definitions, validate_intake_answers
 from app.core.llm import LLMClient, LLMUnavailable
 from app.core.safety import screen_text
 
@@ -35,6 +37,7 @@ class UnderstandingRequest(StrictSchema):
     conversation: list[dict[str, str]] = Field(default_factory=list)
     preferred_language: str | None = Field(default=None, max_length=40)
     questions_asked: list[str] = Field(default_factory=list)
+    field_attempts: dict[str, int] = Field(default_factory=dict)
     attachment_metadata: list[dict[str, str | int | bool | None]] = Field(
         default_factory=list
     )
@@ -68,15 +71,31 @@ class UnderstandingResult(StrictSchema):
     safety_failed: bool = False
     question: str | None = None
     questions_asked: list[str] = Field(default_factory=list)
+    category_ids: list[str] = Field(default_factory=list)
+    incident_datetime: dict[str, str | bool | None] = Field(default_factory=dict)
+    urgency_reason: str | None = None
+    question_field: str | None = None
+    status: Literal["collecting", "ready_for_confirmation", "confirmed"] = "collecting"
+    language_code: Literal["mr", "hi", "en", "mixed", "unknown"] = "unknown"
 
 
 class ExtractedProblem(StrictSchema):
     category_id: str | None = None
+    category_ids: list[str] = Field(default_factory=list)
     description: str | None = None
     location: str | None = None
     urgency: Urgency | None = None
+    urgency_reason: str | None = None
+    urgency_reason_evidence: str | None = None
     sentiment: Literal["positive", "neutral", "negative", "unknown"] = "unknown"
     missing_details: list[str] = Field(default_factory=list)
+    field_answers: dict[str, Any] = Field(default_factory=dict)
+    field_evidence: dict[str, str] = Field(default_factory=dict)
+    incident_date: str | None = None
+    incident_time: str | None = None
+    incident_approximate: bool = False
+    incident_date_evidence: str | None = None
+    incident_time_evidence: str | None = None
     evidence: str | None = None
     urgency_evidence: str | None = None
     entities: list[ComplaintEntity] = Field(default_factory=list)
@@ -127,6 +146,57 @@ _QUESTION_TEXT = {
     },
 }
 
+_FIELD_QUESTIONS = {
+    "landmark": {
+        "english": "What is the nearest public landmark to this issue?",
+        "hindi": "इस समस्या के पास सबसे नज़दीकी सार्वजनिक पहचान-स्थल कौन-सा है?",
+        "marathi": "या समस्येजवळची सर्वात जवळची सार्वजनिक खूण कोणती आहे?",
+        "romanised": "Is samasya ke paas sabse nazdeeki sarvajanik pehchaan kya hai?",
+    },
+    "affected_sites": {
+        "english": "How many sites are affected?",
+        "hindi": "कितने स्थान प्रभावित हैं?",
+        "marathi": "किती ठिकाणे प्रभावित आहेत?",
+        "romanised": "Kitne sthaan prabhavit hain?",
+    },
+    "recurring": {
+        "english": "Has this happened before?",
+        "hindi": "क्या यह समस्या पहले भी हुई है?",
+        "marathi": "ही समस्या यापूर्वीही झाली आहे का?",
+        "romanised": "Kya yeh samasya pehle bhi hui hai?",
+    },
+    "impact": {
+        "english": "How widespread is the issue: one site, a street, an area, or the district?",
+        "hindi": "समस्या कितने क्षेत्र में फैली है—एक स्थान, सड़क, इलाके या पूरे जिले में?",
+        "marathi": "समस्या किती परिसरात आहे—एका ठिकाणी, रस्त्यावर, भागात की संपूर्ण जिल्ह्यात?",
+        "romanised": "Samasya kitne ilaake mein hai—ek sthaan, sadak, area ya poore zile mein?",
+    },
+    "time_band": {
+        "english": "When did it occur: morning, afternoon, or night?",
+        "hindi": "यह कब हुआ—सुबह, दोपहर या रात?",
+        "marathi": "हे कधी घडले—सकाळी, दुपारी की रात्री?",
+        "romanised": "Yeh kab hua—subah, dopahar ya raat?",
+    },
+    "access_blocked": {
+        "english": "Is access blocked?",
+        "hindi": "क्या रास्ता या पहुंच बाधित है?",
+        "marathi": "रस्ता किंवा ये-जा अडलेली आहे का?",
+        "romanised": "Kya raasta ya aana-jaana ruka hua hai?",
+    },
+    "days_seen": {
+        "english": "For how many days has this issue persisted?",
+        "hindi": "यह समस्या कितने दिनों से है?",
+        "marathi": "ही समस्या किती दिवसांपासून सुरू आहे?",
+        "romanised": "Yeh samasya kitne dinon se hai?",
+    },
+    "channel": {
+        "english": "How would you prefer to receive updates: portal, SMS, or email?",
+        "hindi": "आप अपडेट किस माध्यम से लेना चाहेंगे—पोर्टल, SMS या ईमेल?",
+        "marathi": "अपडेट कोणत्या माध्यमातून हवे—पोर्टल, SMS की ईमेल?",
+        "romanised": "Aap updates kis zariye se chahenge—portal, SMS ya email?",
+    },
+}
+
 
 def _normalise(text: str) -> str:
     text = unicodedata.normalize("NFKC", text).casefold()
@@ -160,9 +230,67 @@ def _language_key(language: str | None) -> str:
         return "marathi"
     if value.startswith(("hi", "hin")):
         return "hindi"
-    if "roman" in value:
+    if "roman" in value or "mixed" in value:
         return "romanised"
     return "english"
+
+
+def _language_code(language: str | None, text: str) -> str:
+    value = (language or "").casefold()
+    devanagari = any("\u0900" <= char <= "\u097f" for char in text)
+    latin = any(char.isascii() and char.isalpha() for char in text)
+    if devanagari and latin:
+        return "mixed"
+    if value.startswith(("mr", "mar")):
+        return "mr"
+    if value.startswith(("hi", "hin")):
+        return "hi"
+    if "roman" in value or "mixed" in value:
+        return "mixed"
+    if devanagari:
+        return "unknown"
+    if value.startswith("en") or not value:
+        return "en"
+    return "unknown"
+
+
+def _field_question(field_id: str, language: str | None) -> str:
+    localized = _FIELD_QUESTIONS.get(field_id)
+    if localized:
+        return localized[_language_key(language)]
+    return _QUESTION_TEXT[_language_key(language)]["details"]
+
+
+def _prompt_category_catalog(
+    categories: list[dict[str, str]],
+) -> list[dict[str, str | list[str]]]:
+    return [
+        {
+            "category_id": category.get("category_id", ""),
+            "category": category.get("category", ""),
+            "subcategory": category.get("subcategory", ""),
+            "required_fields": [
+                field_id.strip()
+                for field_id in category.get("required_fields", "").split("|")
+                if field_id.strip()
+            ],
+        }
+        for category in categories
+    ]
+
+
+def _valid_incident_date(value: str) -> bool:
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def _valid_incident_time(value: str) -> bool:
+    try:
+        return datetime_time.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
 
 
 def _verified_location(
@@ -269,9 +397,11 @@ class UnderstandingAgent:
         conversation: list[dict[str, str]] | None = None,
         preferred_language: str | None = None,
         questions_asked: list[str] | None = None,
+        field_attempts: dict[str, int] | None = None,
     ) -> dict:
         messages = conversation or []
         history = questions_asked or []
+        attempts = field_attempts or {}
         source_text = "\n".join(
             [text, *(message["content"] for message in messages
                      if message.get("role") == "user")]
@@ -289,12 +419,54 @@ class UnderstandingAgent:
 
         extraction = state["extraction"]
         problems = extraction.problems if extraction else []
+        if extraction:
+            validated_problems = []
+            for problem in problems:
+                answers, required_missing = validate_intake_answers(
+                    problem.category_id,
+                    problem.field_answers,
+                    problem.field_evidence,
+                    source_text,
+                )
+                missing = list(dict.fromkeys([
+                    *problem.missing_details,
+                    *required_missing,
+                ]))
+                validated_problems.append(problem.model_copy(update={
+                    "field_answers": answers,
+                    "field_evidence": {
+                        field_id: problem.field_evidence[field_id]
+                        for field_id in answers
+                        if field_id in problem.field_evidence
+                    },
+                    "missing_details": missing,
+                }))
+            problems = validated_problems
+            extraction = extraction.model_copy(update={"problems": problems})
         selected_index = extraction.selected_problem_index if extraction else None
         if selected_index is not None and not 0 <= selected_index < len(problems):
             selected_index = None
         if selected_index is None and len(problems) == 1:
             selected_index = 0
         selected = problems[selected_index] if selected_index is not None else None
+        question_field = None
+        if selected and selected.category_id:
+            required_fields = next(
+                (
+                    item.get("required_fields", "").split("|")
+                    for item in categories
+                    if item.get("category_id") == selected.category_id
+                ),
+                [],
+            )
+            question_field = next(
+                (
+                    field_id for field_id in required_fields
+                    if field_id in selected.missing_details
+                    and attempts.get(field_id, 0) < 2
+                ),
+                None,
+            )
 
         language = preferred_language or (extraction.language if extraction else None)
         question = self._next_question(
@@ -302,7 +474,26 @@ class UnderstandingAgent:
             state["extraction_failed"] or state["safety_failed"],
             language, history,
         )
-        if question and len(history) < 3 and question not in history:
+        if selected and question_field:
+            question = _field_question(question_field, language)
+        elif selected and selected.category_id:
+            required_fields = next(
+                (
+                    item.get("required_fields", "").split("|")
+                    for item in categories
+                    if item.get("category_id") == selected.category_id
+                ),
+                [],
+            )
+            if any(
+                field_id in selected.missing_details
+                and attempts.get(field_id, 0) >= 2
+                for field_id in required_fields
+            ):
+                question = None
+        if selected and question_field and question:
+            history = [*history, question]
+        elif question and len(history) < 3 and question not in history:
             history = [*history, question]
         elif question in history or len(history) >= 3:
             question = None
@@ -314,6 +505,22 @@ class UnderstandingAgent:
             category_id = None
         location_text = selected.location if selected else None
         location = _verified_location(location_text, source_text)
+        location_match = location.get("match") or {}
+        location.update({
+            "locality": (
+                location_match.get("village_local")
+                or location_match.get("village")
+                or location_match.get("ward")
+            ),
+            "taluka": location_match.get("taluka"),
+            "pincode": location_match.get("pincode") or None,
+            "pincode_status": (
+                "unavailable" if not location_match.get("pincode") else "unverified"
+            ),
+            "landmark": (
+                selected.field_answers.get("landmark") if selected else None
+            ),
+        })
         missing_details = list(selected.missing_details) if selected else []
 
         completeness_fields = (
@@ -343,6 +550,15 @@ class UnderstandingAgent:
             "language": language or "English",
             "english_text": extraction.english_version if extraction else None,
             "category_id": category_id,
+            "category_ids": (
+                list(dict.fromkeys(
+                    item for item in [
+                        *selected.category_ids,
+                        *([selected.category_id] if selected.category_id else []),
+                    ] if item in candidate_ids
+                ))
+                if selected else []
+            ),
             "description": description,
             "location": location,
             "urgency": selected.urgency if selected else None,
@@ -356,7 +572,33 @@ class UnderstandingAgent:
             "extraction_failed": state["extraction_failed"],
             "safety_failed": state["safety_failed"],
             "question": question,
+            "question_field": question_field,
             "questions_asked": history,
+            "incident_datetime": {
+                "date": (
+                    selected.incident_date
+                    if selected and selected.incident_date
+                    and selected.incident_date_evidence
+                    and _contains(source_text, selected.incident_date_evidence)
+                    and _valid_incident_date(selected.incident_date)
+                    else None
+                ),
+                "time": (
+                    selected.incident_time
+                    if selected and selected.incident_time
+                    and selected.incident_time_evidence
+                    and _contains(source_text, selected.incident_time_evidence)
+                    and _valid_incident_time(selected.incident_time)
+                    else None
+                ),
+                "approximate": bool(selected and selected.incident_approximate),
+            },
+            "urgency_reason": (
+                selected.urgency_reason
+                if selected and selected.urgency_reason_evidence
+                and _contains(source_text, selected.urgency_reason_evidence)
+                else None
+            ),
         }
 
     def process_structured(
@@ -369,6 +611,7 @@ class UnderstandingAgent:
             conversation=request.conversation,
             preferred_language=request.preferred_language,
             questions_asked=request.questions_asked,
+            field_attempts=request.field_attempts,
         )
         category = next(
             (
@@ -405,6 +648,15 @@ class UnderstandingAgent:
             or confidence < config.CONFIDENCE_THRESHOLD
             or bool(legacy["missing_details"])
         )
+        category_ids = list(dict.fromkeys(
+            item for item in selected.get("category_ids", [])
+            if any(
+                category_item.get("category_id") == item
+                for category_item in request.categories
+            )
+        ))
+        if legacy["category_id"] and legacy["category_id"] not in category_ids:
+            category_ids.insert(0, legacy["category_id"])
         summary = (
             legacy["description"] or legacy["english_text"] or request.raw_text
         ).strip()
@@ -440,6 +692,19 @@ class UnderstandingAgent:
             safety_failed=legacy["safety_failed"],
             question=legacy["question"],
             questions_asked=legacy["questions_asked"],
+            category_ids=category_ids,
+            incident_datetime=legacy["incident_datetime"],
+            urgency_reason=legacy["urgency_reason"],
+            question_field=legacy["question_field"],
+            status=(
+                "ready_for_confirmation"
+                if not legacy["question"] and not legacy["missing_details"]
+                else "collecting"
+            ),
+            language_code=_language_code(
+                request.preferred_language or legacy["language"],
+                request.raw_text,
+            ),
         )
         logger.info(
             "understanding_agent_completed",
@@ -463,13 +728,27 @@ class UnderstandingAgent:
             "Include exact evidence quotes copied from the user's text. Use null when "
             "evidence is absent. If there are multiple "
             "problems and none is selected, ask which one to report first. Otherwise ask "
-            "at most one concise next question in the user's language. Do not ask for "
+            "at most one concise next question in the user's language. Return all "
+            "applicable category_ids using only supplied category IDs. For each required "
+            "field, provide a value only when the user's text or conversation explicitly "
+            "supports it, and include an exact field_evidence quote; Python will validate "
+            "answers. Extract incident date/time only when explicitly stated and provide "
+            "exact evidence quotes. Preserve names and place names exactly. Never ask for "
+            "or infer a pincode because the available location catalog has no pincode "
+            "values. Do not ask for "
             "phone numbers, email, Aadhaar, or a full name/address. Do not return a "
             "confidence score. Provide urgency only when an exact urgency quote "
-            "from the text supports it; otherwise set urgency to null. Choose sentiment "
+            "from the text supports it; otherwise set urgency to null. Critical means "
+            "immediate danger to life; high means health/safety risk or an essential "
+            "service stopped; medium means ongoing inconvenience; low means paperwork "
+            "or information. Angry or threatening wording alone does not increase "
+            "urgency. Choose sentiment "
             "as positive, neutral, negative, or unknown based only on the expressed tone.\n"
             f"Preferred language: {state['preferred_language'] or 'detect'}\n"
-            f"Database categories: {json.dumps(state['categories'], ensure_ascii=False)}\n"
+            f"Required field definitions: "
+            f"{json.dumps(intake_field_definitions(), ensure_ascii=False)}\n"
+            f"Database category list: "
+            f"{json.dumps(_prompt_category_catalog(state['categories']), ensure_ascii=False)}\n"
             f"Original text: {state['text']}\n"
             f"Conversation: {json.dumps(state['conversation'], ensure_ascii=False)}"
         )
@@ -485,10 +764,16 @@ class UnderstandingAgent:
         for original_index, problem in enumerate(extraction.problems):
             if not _contains(source_text, problem.evidence):
                 continue
+            valid_category_ids = list(dict.fromkeys(
+                category_id
+                for category_id in problem.category_ids
+                if category_id in allowed_ids
+            ))
             index_map[original_index] = len(validated_problems)
             validated_problems.append(problem.model_copy(update={
                 "category_id": problem.category_id
                 if problem.category_id in allowed_ids else None,
+                "category_ids": valid_category_ids,
                 "location": problem.location
                 if _contains(source_text, problem.location) else None,
                 "urgency": problem.urgency

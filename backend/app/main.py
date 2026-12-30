@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import math
 import secrets
 import time
@@ -8,8 +9,9 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -17,6 +19,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.api.auth import router as citizen_auth_router
 from app.api.complaints import router as citizen_complaints_router
 from app.core import config
+from app.core.attachments import attachment_path
+from app.core.intake_catalog import (
+    category_requirements,
+    intake_field_definitions,
+    validate_intake_answers,
+)
+from app.core.ocr import extract_attachment_text
+from app.core.stt import GroqWhisperTranscriber, SpeechServiceUnavailable
 from app.agents.action import (
     ActionAgent,
     ActionRequest,
@@ -30,7 +40,12 @@ from app.agents.duplicates import (
     group_case_with_candidate,
     ungroup_case,
 )
-from app.agents.intake import IntakeAgent, UnderstandingRequest
+from app.agents.intake import (
+    IntakeAgent,
+    UnderstandingRequest,
+    _field_question,
+    _verified_location,
+)
 from app.agents.predictive import PredictiveAgent, PredictiveRequest
 from app.agents.retrieval import RetrievalAgent, RetrievalRequest
 from app.agents.verification import VerificationAgent, VerificationRequest
@@ -77,10 +92,12 @@ from app.db.models import (
     Category,
     CitizenComplaintOwnership,
     CitizenDraftOwnership,
+    ComplaintAttachment,
     Department,
     DuplicateAssessment,
     Grievance,
     IntakeDraft,
+    IntakeDraftDetails,
     IntakeTraceState,
     OfficerUser,
     OutboxEvent,
@@ -292,14 +309,129 @@ _default_action_adapter = MockOutboundAdapter()
 
 def _category_candidates(db: Session) -> list[dict[str, str]]:
     rows = db.scalars(select(Category).order_by(Category.category_id)).all()
+    required_by_category = category_requirements()
+    fields = intake_field_definitions()
     return [
         {
             "category_id": row.category_id,
             "category": row.category,
             "subcategory": row.subcategory,
+            "required_fields": "|".join(
+                required_by_category.get(row.category_id, [])
+            ),
+            "field_definitions": json.dumps(
+                [
+                    fields[field_id]
+                    for field_id in required_by_category.get(row.category_id, [])
+                    if field_id in fields
+                ],
+                ensure_ascii=False,
+            ),
         }
         for row in rows
     ]
+
+
+def _validate_draft_before_confirmation(
+    db: Session,
+    draft: IntakeDraft,
+) -> IntakeDraftDetails:
+    details = _ensure_draft_details(db, draft.id)
+    question_field = details.structured_data.get("question_field")
+    if (
+        draft.question
+        and question_field
+        and details.field_attempts.get(question_field, 0) < 2
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Please answer the current follow-up or try it once more before confirming.",
+        )
+    active_category_ids = set(
+        db.scalars(select(Category.category_id)).all()
+    )
+    if draft.category_id and draft.category_id not in active_category_ids:
+        draft.category_id = None
+        draft.confidence = None
+        draft.missing_details = list(dict.fromkeys([
+            *draft.missing_details,
+            "category_review",
+        ]))
+        details.structured_data["category_ids"] = []
+        details.structured_data["status"] = "collecting"
+    if draft.location:
+        source_text = "\n".join(
+            [draft.current_text, *[
+                message.get("content", "")
+                for message in draft.conversation
+                if message.get("role") == "user"
+            ]]
+        )
+        revalidated_location = _verified_location(
+            draft.location.get("value"),
+            source_text,
+        )
+        location_match = revalidated_location.get("match") or {}
+        revalidated_location.update({
+            "locality": (
+                location_match.get("village_local")
+                or location_match.get("village")
+                or location_match.get("ward")
+            ),
+            "taluka": location_match.get("taluka"),
+            "pincode": None,
+            "pincode_status": "unavailable",
+            "landmark": draft.location.get("landmark"),
+        })
+        draft.location = revalidated_location
+        answers, missing = validate_intake_answers(
+            draft.category_id,
+            details.structured_data.get("field_answers", {}),
+            details.structured_data.get("field_evidence", {}),
+            source_text,
+        )
+        details.structured_data["field_answers"] = answers
+        requirements = category_requirements().get(draft.category_id, [])
+        draft.missing_details = list(dict.fromkeys([
+            *[item for item in draft.missing_details if item not in requirements],
+            *missing,
+        ]))
+        details.structured_data["field_evidence"] = {
+            field_id: details.structured_data.get("field_evidence", {})[field_id]
+            for field_id in answers
+            if field_id in details.structured_data.get("field_evidence", {})
+        }
+        incident_datetime = details.structured_data.get("incident_datetime", {})
+        date_value = incident_datetime.get("date")
+        if date_value:
+            try:
+                datetime.strptime(date_value, "%Y-%m-%d")
+            except (TypeError, ValueError):
+                incident_datetime["date"] = None
+                draft.missing_details = list(dict.fromkeys([
+                    *draft.missing_details,
+                    "incident_date",
+                ]))
+        time_value = incident_datetime.get("time")
+        if time_value:
+            try:
+                datetime.fromisoformat(f"2000-01-01T{time_value}")
+            except (TypeError, ValueError):
+                incident_datetime["time"] = None
+                draft.missing_details = list(dict.fromkeys([
+                    *draft.missing_details,
+                    "incident_time",
+                ]))
+        details.structured_data["incident_datetime"] = incident_datetime
+    valid_category_ids = set(
+        db.scalars(select(Category.category_id)).all()
+    )
+    details.structured_data["category_ids"] = [
+        category_id
+        for category_id in details.structured_data.get("category_ids", [])
+        if category_id in valid_category_ids
+    ]
+    return details
 
 
 def _draft_by_token(
@@ -310,7 +442,9 @@ def _draft_by_token(
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=404, detail="Draft not found.")
     token = authorization.removeprefix("Bearer ").strip()
-    draft = db.get(IntakeDraft, draft_id)
+    draft = db.scalar(
+        select(IntakeDraft).where(IntakeDraft.id == draft_id).with_for_update()
+    )
     if (
         draft is None
         or not token
@@ -436,15 +570,115 @@ def _trace_language_code(value: str | None) -> str:
     return "unknown"
 
 
+def _ensure_draft_details(db: Session, draft_id: str) -> IntakeDraftDetails:
+    details = db.get(IntakeDraftDetails, draft_id)
+    if details is None:
+        details = IntakeDraftDetails(draft_id=draft_id)
+        db.add(details)
+        db.flush()
+    return details
+
+
 def _run_intake(db: Session, draft: IntakeDraft) -> None:
     started_at = time.perf_counter()
+    details = _ensure_draft_details(db, draft.id)
     result = _agent().process_structured(UnderstandingRequest(
         raw_text=draft.current_text,
         categories=_category_candidates(db),
         conversation=draft.conversation,
         preferred_language=draft.preferred_language or None,
         questions_asked=draft.questions_asked,
+        field_attempts=details.field_attempts,
     )).model_dump(mode="json")
+    selected_index = result["selected_issue_index"]
+    selected_issue = (
+        result["candidate_issues"][selected_index]
+        if selected_index is not None
+        and 0 <= selected_index < len(result["candidate_issues"])
+        else {}
+    )
+    category_id = result["category_id"]
+    if selected_issue and category_id:
+        prior_details = details.structured_data
+        if not isinstance(prior_details, dict):
+            prior_details = {}
+        prior_category_id = prior_details.get("field_category_id") or draft.category_id
+        prior_answers = prior_details.get("field_answers", {})
+        prior_evidence = prior_details.get("field_evidence", {})
+        if prior_category_id != category_id:
+            prior_answers = {}
+            prior_evidence = {}
+        if not isinstance(prior_answers, dict):
+            prior_answers = {}
+        if not isinstance(prior_evidence, dict):
+            prior_evidence = {}
+        current_answers = selected_issue.get("field_answers", {})
+        current_evidence = selected_issue.get("field_evidence", {})
+        if not isinstance(current_answers, dict):
+            current_answers = {}
+        if not isinstance(current_evidence, dict):
+            current_evidence = {}
+        source_text = "\n".join([
+            draft.current_text,
+            *[
+                message.get("content", "")
+                for message in draft.conversation
+                if message.get("role") == "user"
+            ],
+        ])
+        merged_answers, missing_fields = validate_intake_answers(
+            category_id,
+            {**prior_answers, **current_answers},
+            {**prior_evidence, **current_evidence},
+            source_text,
+        )
+        required_fields = category_requirements().get(category_id, [])
+        other_missing = [
+            item for item in result["missing_details"]
+            if item not in required_fields
+        ]
+        result["missing_details"] = list(dict.fromkeys([
+            *other_missing,
+            *missing_fields,
+        ]))
+        selected_issue["field_answers"] = merged_answers
+        selected_issue["field_evidence"] = {
+            field_id: ({**prior_evidence, **current_evidence})[field_id]
+            for field_id in merged_answers
+        }
+        selected_issue["missing_details"] = result["missing_details"]
+        result["candidate_issues"][selected_index] = selected_issue
+
+        old_question_field = result["question_field"]
+        old_question = result["question"]
+        questions_asked = list(result["questions_asked"])
+        if old_question_field and old_question and questions_asked:
+            if questions_asked[-1] == old_question:
+                questions_asked.pop()
+        next_question_field = next(
+            (
+                field_id for field_id in required_fields
+                if field_id in missing_fields
+                and details.field_attempts.get(field_id, 0) < 2
+            ),
+            None,
+        )
+        result["question_field"] = next_question_field
+        if next_question_field:
+            result["question"] = _field_question(
+                next_question_field,
+                draft.preferred_language or result["language"],
+            )
+            questions_asked.append(result["question"])
+        elif old_question_field:
+            result["question"] = None
+        result["questions_asked"] = questions_asked
+        result["status"] = (
+            "ready_for_confirmation"
+            if not result["question"] and not result["missing_details"]
+            else "collecting"
+        )
+
     verification = _verification_agent.verify(VerificationRequest(
         original_text=draft.current_text,
         category_id=result["category_id"],
@@ -457,10 +691,29 @@ def _run_intake(db: Session, draft: IntakeDraft) -> None:
         *verification.safety_flags,
         *verification.privacy_flags,
     ]))
+    if has_immediate_danger(result["safety_flags"]):
+        result["urgency"] = "critical"
+        result["urgency_reason"] = (
+            "Immediate danger requires urgent human attention. Call 112 if anyone is in danger."
+        )
     if result["confidence"] is not None:
         result["confidence"] = min(result["confidence"], verification.confidence)
     result["verification"] = verification.model_dump(mode="json")
     _apply_intake_result(draft, result)
+    details.structured_data = {
+        "category_ids": result["category_ids"],
+        "category_name": result["category"],
+        "field_category_id": result["category_id"],
+        "language_code": result["language_code"],
+        "location": result["location"],
+        "incident_datetime": result["incident_datetime"],
+        "urgency_reason": result["urgency_reason"],
+        "question_field": result["question_field"],
+        "field_answers": selected_issue.get("field_answers", {}),
+        "field_evidence": selected_issue.get("field_evidence", {}),
+        "missing_details": result["missing_details"],
+        "status": result["status"],
+    }
     elapsed_ms = max(0, round((time.perf_counter() - started_at) * 1000))
     trace_state = db.get(IntakeTraceState, draft.id)
     metadata = dict(trace_state.safe_metadata) if trace_state else {}
@@ -489,6 +742,16 @@ def _run_intake(db: Session, draft: IntakeDraft) -> None:
     else:
         trace_state.safe_metadata = metadata
     db.add(trace_state)
+    write_ai_audit(
+        db,
+        "INTAKE_DRAFT_PROCESSED",
+        result["confidence"],
+        f"status={metadata['status']}; language={metadata['language']}; "
+        f"category={metadata.get('category_code') or 'unresolved'}; "
+        f"missing_fields={len(result['missing_details'])}; "
+        f"configured_models={','.join(configured_model_labels())}",
+        model="langgraph-intake",
+    )
 
 
 def _policy_trace_reason_code(result: dict) -> str:
@@ -510,7 +773,10 @@ def _policy_trace_reason_code(result: dict) -> str:
     return "AUTO_PATH"
 
 
-def _draft_payload(draft: IntakeDraft) -> dict:
+def _draft_payload(
+    draft: IntakeDraft,
+    details: IntakeDraftDetails | None = None,
+) -> dict:
     return {
         "draft_id": draft.id,
         "status": draft.status,
@@ -531,6 +797,8 @@ def _draft_payload(draft: IntakeDraft) -> dict:
         "llm_failed": draft.llm_failed,
         "question": draft.question,
         "questions_asked": draft.questions_asked,
+        "structured_data": details.structured_data if details else {},
+        "field_attempts": details.field_attempts if details else {},
     }
 
 
@@ -603,24 +871,115 @@ def start_intake_draft(
     db: Session = Depends(get_db),
 ):
     access_token = secrets.token_urlsafe(32)
+    preferred_language = request.language or ""
+    if preferred_language.strip().casefold() in {"auto", "auto detect", "detect"}:
+        preferred_language = ""
     draft = IntakeDraft(
         id=secrets.token_urlsafe(18),
         access_token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
         original_text=request.text,
         current_text=request.text,
-        preferred_language=request.language or "",
+        preferred_language=preferred_language,
         conversation=[],
         questions_asked=[],
         safety_flags=[],
     )
     db.add(draft)
     db.flush()
+    details = IntakeDraftDetails(draft_id=draft.id)
+    db.add(details)
+    db.flush()
     owner_user_id = _citizen_owner_from_optional_authorization(db, authorization)
     if owner_user_id is not None:
         db.add(CitizenDraftOwnership(draft_id=draft.id, user_id=owner_user_id))
     _run_intake(db, draft)
     db.commit()
-    return {"access_token": access_token, "draft": _draft_payload(draft)}
+    return {
+        "access_token": access_token,
+        "draft": _draft_payload(draft, details),
+    }
+
+
+@app.post("/api/intake/voice")
+async def transcribe_intake_voice(
+    file: UploadFile = File(...),
+    language: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+):
+    allowed_types = {
+        "audio/aac",
+        "audio/flac",
+        "audio/mp4",
+        "audio/mpeg",
+        "audio/ogg",
+        "audio/wav",
+        "audio/webm",
+        "audio/x-m4a",
+        "audio/x-wav",
+    }
+    media_type = (file.content_type or "").split(";", 1)[0].casefold()
+    if media_type not in allowed_types:
+        raise HTTPException(
+            status_code=415,
+            detail="Use a supported audio recording format.",
+        )
+    if language not in {None, "en", "hi", "mr"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Language hint must be en, hi, or mr.",
+        )
+    audio = await file.read(15 * 1024 * 1024 + 1)
+    if len(audio) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Audio must be 15 MB or smaller.")
+    if not audio:
+        raise HTTPException(status_code=422, detail="The audio recording is empty.")
+    transcriber = getattr(
+        app.state, "speech_transcriber", GroqWhisperTranscriber()
+    )
+    started_at = time.perf_counter()
+    try:
+        result = await transcriber.transcribe(
+            audio,
+            filename=file.filename or "complaint-audio.webm",
+            content_type=media_type,
+            language=language,
+        )
+    except SpeechServiceUnavailable as error:
+        write_ai_audit(
+            db,
+            "VOICE_TRANSCRIPTION_FAILED",
+            None,
+            "Speech transcription provider was unavailable.",
+            model="groq-whisper",
+        )
+        db.commit()
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    latency_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+    write_ai_audit(
+        db,
+        "VOICE_TRANSCRIBED",
+        result.confidence,
+        f"Speech transcription completed; language {result.language or 'unknown'}; "
+        "provider confidence unavailable.",
+        model="groq-whisper",
+    )
+    db.commit()
+    emit_grievance_trace(
+        [("Intake", {
+            "status": "COMPLETED",
+            "language": _trace_language_code(result.language),
+            "models": ["groq-whisper-large-v3-turbo"],
+            "latency_ms": latency_ms,
+        })],
+        sensitive=False,
+    )
+    return {
+        "transcript": result.text,
+        "language": result.language,
+        "confidence": result.confidence,
+    }
 
 
 @app.post("/intake/drafts/{draft_id}/reply")
@@ -633,11 +992,29 @@ def reply_to_intake_draft(
     draft, _ = _draft_by_token(db, draft_id, authorization)
     if draft.status != "DRAFT":
         raise HTTPException(status_code=409, detail="Draft is no longer open.")
+    details = _ensure_draft_details(db, draft.id)
+    question_field = details.structured_data.get("question_field")
+    if question_field:
+        attempts = dict(details.field_attempts)
+        attempts[question_field] = min(2, attempts.get(question_field, 0) + 1)
+        details.field_attempts = attempts
     draft.conversation.append({"role": "user", "content": request.text})
     draft.question = None
     _run_intake(db, draft)
     db.commit()
-    return {"draft": _draft_payload(draft)}
+    return {"draft": _draft_payload(draft, details)}
+
+
+@app.get("/intake/drafts/{draft_id}")
+def get_intake_draft(
+    draft_id: str,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    draft, _ = _draft_by_token(db, draft_id, authorization)
+    return {
+        "draft": _draft_payload(draft, db.get(IntakeDraftDetails, draft.id))
+    }
 
 
 @app.put("/intake/drafts/{draft_id}")
@@ -653,9 +1030,12 @@ def edit_intake_draft(
     draft.current_text = request.text
     draft.conversation = []
     draft.question = None
+    details = _ensure_draft_details(db, draft.id)
+    details.field_attempts = {}
+    details.structured_data = {}
     _run_intake(db, draft)
     db.commit()
-    return {"draft": _draft_payload(draft)}
+    return {"draft": _draft_payload(draft, details)}
 
 
 @app.post("/intake/drafts/{draft_id}/confirm")
@@ -679,6 +1059,7 @@ def confirm_intake_draft(
     if draft.status != "DRAFT":
         raise HTTPException(status_code=409, detail="Draft cannot be confirmed.")
 
+    details = _validate_draft_before_confirmation(db, draft)
     intake_trace_state = db.get(IntakeTraceState, draft.id)
     verification_metadata = (
         intake_trace_state.safe_metadata if intake_trace_state else {}
@@ -940,6 +1321,8 @@ def confirm_intake_draft(
         reference_no=reference_no,
         complaint_text=draft.current_text,
     )
+    details.confirmed_at = datetime.now(timezone.utc)
+    details.structured_data["status"] = "confirmed"
     db.commit()
 
     intake_metadata = (
@@ -1528,6 +1911,20 @@ def officer_case_detail(
             }
             for row in audit_rows
         ],
+        "attachments": [
+            {
+                "id": row.id,
+                "filename": row.original_filename,
+                "media_type": row.media_type,
+                "size_bytes": row.size_bytes,
+                "created_at": row.created_at,
+            }
+            for row in db.scalars(
+                select(ComplaintAttachment)
+                .where(ComplaintAttachment.grievance_id == grievance.id)
+                .order_by(ComplaintAttachment.created_at, ComplaintAttachment.id)
+            ).all()
+        ],
         "outbox": [
             {
                 "id": row.id,
@@ -1599,6 +1996,85 @@ def ungroup_duplicate_case(
         "reference_no": grievance.reference_no,
         "incident_id": grievance.incident_id,
         "status": assessment.status,
+    }
+
+
+@app.get("/officer/cases/{reference_no}/attachments")
+def officer_case_attachments(
+    reference_no: str,
+    _user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    rows = db.scalars(
+        select(ComplaintAttachment)
+        .where(ComplaintAttachment.grievance_id == grievance.id)
+        .order_by(ComplaintAttachment.created_at, ComplaintAttachment.id)
+    ).all()
+    return [
+        {
+            "id": row.id,
+            "filename": row.original_filename,
+            "media_type": row.media_type,
+            "size_bytes": row.size_bytes,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+@app.get("/officer/cases/{reference_no}/attachments/{attachment_id}/content")
+def officer_download_attachment(
+    reference_no: str,
+    attachment_id: int,
+    _user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    row = db.scalar(select(ComplaintAttachment).where(
+        ComplaintAttachment.id == attachment_id,
+        ComplaintAttachment.grievance_id == grievance.id,
+    ))
+    if row is None:
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    return FileResponse(
+        attachment_path(row.storage_key),
+        media_type=row.media_type,
+        filename=row.original_filename,
+        content_disposition_type="attachment",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.post("/officer/cases/{reference_no}/attachments/{attachment_id}/ocr")
+def officer_extract_attachment_text(
+    reference_no: str,
+    attachment_id: int,
+    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    row = db.scalar(select(ComplaintAttachment).where(
+        ComplaintAttachment.id == attachment_id,
+        ComplaintAttachment.grievance_id == grievance.id,
+    ))
+    if row is None:
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    extracted_text = extract_attachment_text(
+        attachment_path(row.storage_key), row.media_type
+    )
+    write_action_audit(
+        db,
+        user.username,
+        "ATTACHMENT_OCR_REVIEWED",
+        grievance.reference_no,
+        f"Officer extracted text from evidence file {row.id} for review.",
+    )
+    db.commit()
+    return {
+        "attachment_id": row.id,
+        "text": extracted_text,
+        "empty": not bool(extracted_text),
     }
 
 

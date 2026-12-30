@@ -14,6 +14,11 @@ export type Draft = {
     value: string | null;
     verified: boolean;
     status: string;
+    locality?: string | null;
+    taluka?: string | null;
+    pincode?: string | null;
+    pincode_status?: string | null;
+    landmark?: string | null;
   } | null;
   urgency: string | null;
   missing_details: string[];
@@ -29,6 +34,27 @@ export type Draft = {
   llm_failed: boolean;
   question: string | null;
   questions_asked: string[];
+  structured_data: {
+    category_ids?: string[];
+    category_name?: string | null;
+    language_code?: "mr" | "hi" | "en" | "mixed" | "unknown";
+    incident_datetime?: {
+      date?: string | null;
+      time?: string | null;
+      approximate?: boolean;
+    };
+    urgency_reason?: string | null;
+    question_field?: string | null;
+    field_answers?: Record<string, string | number | boolean>;
+    status?: "collecting" | "ready_for_confirmation" | "confirmed";
+  };
+  field_attempts: Record<string, number>;
+};
+
+export type VoiceTranscription = {
+  transcript: string;
+  language: string | null;
+  confidence: number | null;
 };
 
 export type StartDraftResponse = {
@@ -72,6 +98,15 @@ export type CitizenComplaint = {
   location: { value?: string | null; verified?: boolean } | null;
   created_at: string;
   timeline: Array<{ action: string; timestamp: string }>;
+  attachments: ComplaintAttachment[];
+};
+
+export type ComplaintAttachment = {
+  id: number;
+  filename: string;
+  media_type: string;
+  size_bytes: number;
+  created_at: string;
 };
 
 export type TicketStatus = {
@@ -189,6 +224,7 @@ export type OfficerCaseDetail = {
     reasoning: string;
     timestamp: string;
   }>;
+  attachments: ComplaintAttachment[];
   outbox: Array<{
     id: number;
     event_type: string;
@@ -261,6 +297,27 @@ async function request<T>(
 }
 
 export const api = {
+  transcribeVoice: async (audio: Blob, language: string) => {
+    const form = new FormData();
+    const extension = audio.type.includes("mp4") ? "mp4" : "webm";
+    form.set("file", audio, `complaint.${extension}`);
+    const languageCode = {
+      English: "en",
+      Hindi: "hi",
+      Marathi: "mr",
+    }[language];
+    if (languageCode) form.set("language", languageCode);
+    const response = await fetch(`${API_BASE}/api/intake/voice`, {
+      method: "POST",
+      body: form,
+      cache: "no-store",
+    });
+    const body = await response.json();
+    if (!response.ok) {
+      throw new Error(body.detail ?? "Audio transcription could not be completed.");
+    }
+    return body as VoiceTranscription;
+  },
   registerCitizen: (email: string, password: string, displayName: string) =>
     request<CitizenUser>("/api/auth/register", {
       method: "POST",
@@ -277,11 +334,56 @@ export const api = {
     request<{ status: string }>("/api/auth/logout", { method: "POST" }, token),
   myComplaints: (token: string) =>
     request<CitizenComplaint[]>("/api/complaints", { method: "GET" }, token),
+  uploadComplaintAttachment: async (referenceNo: string, token: string, file: File) => {
+    const form = new FormData();
+    form.set("file", file);
+    const response = await fetch(
+      `${API_BASE}/api/complaints/${encodeURIComponent(referenceNo)}/attachments`,
+      { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: form, cache: "no-store" },
+    );
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.detail ?? "The attachment could not be uploaded.");
+    return body as ComplaintAttachment;
+  },
+  downloadCitizenAttachment: async (referenceNo: string, attachmentId: number, token: string) => {
+    const response = await fetch(
+      `${API_BASE}/api/complaints/${encodeURIComponent(referenceNo)}/attachments/${attachmentId}/content`,
+      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
+    );
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.detail ?? "The attachment could not be downloaded.");
+    }
+    return response.blob();
+  },
+  downloadOfficerAttachment: async (referenceNo: string, attachmentId: number, token: string) => {
+    const response = await fetch(
+      `${API_BASE}/officer/cases/${encodeURIComponent(referenceNo)}/attachments/${attachmentId}/content`,
+      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
+    );
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.detail ?? "The attachment could not be downloaded.");
+    }
+    return response.blob();
+  },
+  extractOfficerAttachmentText: (referenceNo: string, attachmentId: number, token: string) =>
+    request<{ attachment_id: number; text: string; empty: boolean }>(
+      `/officer/cases/${encodeURIComponent(referenceNo)}/attachments/${attachmentId}/ocr`,
+      { method: "POST" },
+      token,
+    ),
   startDraft: (text: string, language: string, citizenToken?: string) =>
     request<StartDraftResponse>("/intake/drafts", {
       method: "POST",
       body: JSON.stringify({ text, language }),
     }, citizenToken),
+  getDraft: (draftId: string, token: string) =>
+    request<{ draft: Draft }>(
+      `/intake/drafts/${encodeURIComponent(draftId)}`,
+      { method: "GET" },
+      token,
+    ),
   reply: (draftId: string, token: string, text: string) =>
     request<{ draft: Draft }>(
       `/intake/drafts/${encodeURIComponent(draftId)}/reply`,

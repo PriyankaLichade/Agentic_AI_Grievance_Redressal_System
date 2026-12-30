@@ -41,6 +41,8 @@ export default function OfficerPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [ocrBusyId, setOcrBusyId] = useState<number | null>(null);
+  const [ocrResults, setOcrResults] = useState<Record<number, string>>({});
 
   useEffect(() => {
     const saved = sessionStorage.getItem(SESSION_KEY);
@@ -1015,6 +1017,49 @@ export default function OfficerPage() {
                   )}
                 </section>
               )}
+
+              <section>
+                <h3 className="font-semibold">Citizen evidence</h3>
+                {selected.attachments.length === 0 ? (
+                  <p className="mt-2 text-sm text-slate-500">No evidence files attached.</p>
+                ) : (
+                  <ul className="mt-2 space-y-2 text-sm">
+                    {selected.attachments.map((attachment) => (
+                      <li className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 p-3" key={attachment.id}>
+                        <span>{attachment.filename} · {(attachment.size_bytes / 1024).toFixed(0)} KB</span>
+                        <button className="font-semibold text-emerald-800 underline" onClick={async () => {
+                          try {
+                            const blob = await api.downloadOfficerAttachment(selected.reference_no, attachment.id, session.access_token);
+                            const url = URL.createObjectURL(blob);
+                            const link = document.createElement("a");
+                            link.href = url;
+                            link.download = attachment.filename;
+                            link.click();
+                            URL.revokeObjectURL(url);
+                          } catch (requestError) {
+                            setError(requestError instanceof Error ? requestError.message : "Attachment download failed.");
+                          }
+                        }} type="button">Download evidence</button>
+                        <button className="font-semibold text-emerald-800 underline disabled:opacity-50" disabled={ocrBusyId === attachment.id} onClick={async () => {
+                          setOcrBusyId(attachment.id);
+                          setError("");
+                          try {
+                            const result = await api.extractOfficerAttachmentText(selected.reference_no, attachment.id, session.access_token);
+                            setOcrResults((current) => ({ ...current, [attachment.id]: result.text || "No readable text found." }));
+                          } catch (requestError) {
+                            setError(requestError instanceof Error ? requestError.message : "OCR failed.");
+                          } finally {
+                            setOcrBusyId(null);
+                          }
+                        }} type="button">{ocrBusyId === attachment.id ? "Reading…" : "Extract text"}</button>
+                        {ocrResults[attachment.id] !== undefined && (
+                          <pre className="max-h-64 w-full overflow-auto whitespace-pre-wrap rounded-lg border border-slate-200 bg-white p-3 text-xs">{ocrResults[attachment.id]}</pre>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
 
               <section>
                 <h3 className="font-semibold">Outbound actions</h3>

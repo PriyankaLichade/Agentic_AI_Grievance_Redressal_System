@@ -19,7 +19,7 @@ def _grievance(reference_no, text, *, sensitive=False):
     )
 
 
-def test_grouping_suggests_without_deleting_either_complaint():
+def test_exact_match_requires_review_when_incident_time_is_unknown():
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     with Session(engine) as session:
@@ -41,8 +41,10 @@ def test_grouping_suggests_without_deleting_either_complaint():
             embedding_error="test fallback",
         )
 
-        assert result.status == "SUGGESTED"
-        assert result.matching_mode == "LEXICAL_FALLBACK"
+        assert result.status == "OFFICER_REVIEW"
+        assert result.match_type == "EXACT"
+        assert result.matching_mode == "EXACT_TEXT"
+        assert result.human_review_required is True
         assert result.matched_reference == "GRV-OLD-001"
         assert result.complaint_preserved is True
         assert session.get(Grievance, candidate_id) is not None

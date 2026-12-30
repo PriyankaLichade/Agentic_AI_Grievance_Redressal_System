@@ -515,9 +515,11 @@ def test_unknown_model_category_is_discarded_and_reviewed(api_factory):
     with api_factory(fake) as (client, _engine):
         started = start_draft(client)
         assert started["draft"]["category_id"] is None
-        prompt = fake.prompts[0]
-        assert "CAT-WATER" in prompt and "CAT-LIGHT" in prompt
-        assert "NOT-IN-DATABASE" not in prompt
+        assert any(
+            "CAT-WATER" in prompt and "CAT-LIGHT" in prompt
+            for prompt in fake.prompts
+        )
+        assert all("NOT-IN-DATABASE" not in prompt for prompt in fake.prompts)
         response = client.post(
             f"/intake/drafts/{started['draft']['draft_id']}/confirm",
             headers={"Authorization": f"Bearer {started['access_token']}"},
@@ -734,6 +736,72 @@ def test_reply_edit_cancel_and_track_are_token_protected(api_factory):
             headers=headers,
         )
         assert cancelled.json()["status"] == "CANCELLED"
+
+
+def test_reply_keeps_previously_valid_required_field_answers(api_factory):
+    complaint = "A pothole is near the bus stand."
+    first_extraction = IntakeExtraction(
+        language="English",
+        english_version=complaint,
+        problems=[ExtractedProblem(
+            category_id="C001",
+            description="A pothole is present.",
+            evidence=complaint,
+            field_answers={"landmark": "bus stand"},
+            field_evidence={"landmark": "near the bus stand"},
+        )],
+        selected_problem_index=0,
+    )
+    second_extraction = IntakeExtraction(
+        language="English",
+        english_version=complaint,
+        problems=[ExtractedProblem(
+            category_id="C001",
+            description="A pothole is present.",
+            evidence=complaint,
+            field_answers={"access_blocked": True},
+            field_evidence={"access_blocked": "Access is blocked"},
+        )],
+        selected_problem_index=0,
+    )
+
+    with api_factory(FakeLLM([first_extraction, second_extraction])) as (
+        client,
+        engine,
+    ):
+        with Session(engine) as session:
+            session.add(Category(
+                category_id="C001",
+                category="Roads and Infrastructure",
+                subcategory="Potholes / damaged roads",
+                department_id="DEPT-WATER",
+                default_assignee="Road Officer",
+                sla_days=3,
+                sensitive=False,
+                identity_hiding=False,
+                default_priority="HIGH",
+                auto_resolution_allowed=False,
+            ))
+            session.commit()
+
+        started = start_draft(client, text=complaint)
+        first_draft = started["draft"]
+        assert first_draft["structured_data"]["field_answers"] == {
+            "landmark": "bus stand"
+        }
+        response = client.post(
+            f"/intake/drafts/{first_draft['draft_id']}/reply",
+            json={"text": "Access is blocked."},
+            headers={"Authorization": f"Bearer {started['access_token']}"},
+        )
+        assert response.status_code == 200
+        updated = response.json()["draft"]
+        assert updated["structured_data"]["field_answers"] == {
+            "landmark": "bus stand",
+            "access_blocked": True,
+        }
+        assert updated["missing_details"] == ["days_seen"]
+        assert updated["structured_data"]["question_field"] == "days_seen"
 
 
 def test_location_is_unverified_without_csv_and_verified_from_csv(tmp_path):

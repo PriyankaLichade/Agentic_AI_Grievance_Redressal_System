@@ -6,6 +6,8 @@ decide what may be automated, and officers handle sensitive or uncertain cases.
 
 ## Features
 - Chat intake in Marathi, Hindi, English and romanised text
+- Category-specific required details are asked one at a time in the selected language
+- Browser voice dictation for English, Hindi and Marathi intake
 - Draft confirmation before a ticket is submitted
 - Policy engine driven by a category master file
 - Keyword and LLM safety screening; AI cannot close sensitive cases
@@ -17,7 +19,6 @@ decide what may be automated, and officers handle sensitive or uncertain cases.
 - Optional privacy-safe Langfuse traces for confirmed grievances
 
 ## Planned
-- Voice intake
 - Hotspot map, decision receipt, safety vs automation chart
 
 ## Tech stack
@@ -105,5 +106,39 @@ See the [Langfuse Python SDK instrumentation docs](https://langfuse.com/docs/obs
   have not yet been added
 
 ## Data
-Development uses synthetic HackFusion mock data. Village names come from the
-Local Government Directory, Government of India.
+Development uses synthetic HackFusion mock data. The active department and
+category master CSVs are from the V4 policy snapshot; the existing 800-row
+mock grievance history and location directory are retained. The ZIP's V2/V3
+snapshots and invalid fixtures are not active data, and `policy_cases.csv` is
+for policy testing rather than complaint history. V4 `local_rules.csv` and
+`fields.csv` plus its evidence and escalation settings are not yet applied by
+the runtime importer. Village names come from the Local Government Directory,
+Government of India.
+
+## Complaint evidence uploads
+Signed-in citizens can attach PDF, JPEG, or PNG evidence to their complaints
+from the account page. Files are limited to 8 MB, checked against their basic
+file signatures, and stored outside the public web root in
+`backend/private_uploads` by default. Set `ATTACHMENT_STORAGE_DIR` to use a
+private persistent directory in deployments. The directory is ignored by Git.
+Citizens can access only files belonging to their own complaints; signed-in
+officers and supervisors can review evidence from the case dashboard. Content
+malware scanning is not included yet.
+
+Officers can request on-demand OCR from an evidence file in the case dashboard.
+Install the Python OCR packages with `pip install -r backend/requirements.txt`
+and install the Tesseract OCR engine separately on the backend machine. The
+Tesseract executable must be available on `PATH`. OCR defaults to English;
+set `OCR_LANGUAGES=eng+hin+mar` after installing those Tesseract language
+data files to enable those languages. PDF OCR is limited to five pages per
+request. Extracted text is shown to the officer for review and is not used to
+replace the complaint or stored as an audit payload.
+
+Voice intake records audio in the browser, then sends it to
+`POST /api/intake/voice` for transcription with Groq Whisper. Set
+`GROQ_API_KEY` in `.env`; `STT_MODEL` defaults to
+`whisper-large-v3-turbo`. Recordings are processed in memory and are not kept
+as attachments. The provider does not currently return a confidence score, so
+the app labels confidence unavailable and requires citizens to review/edit the
+transcript before sending. If the provider is not configured or unavailable,
+the app reports the failure and the citizen can type the complaint instead.
