@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 
 from sqlalchemy import (JSON, Boolean, CheckConstraint, DDL, Date, DateTime, Float,
                         ForeignKey, Integer, String, Text, UniqueConstraint, event)
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 STATUSES = ("AWAITING_CONFIRMATION", "SUBMITTED", "ASSIGNED", "IN_PROGRESS",
             "RESOLUTION_PROPOSED", "CLOSED", "REOPENED")
@@ -22,6 +22,12 @@ class Department(Base):
     department_id: Mapped[str] = mapped_column(String, primary_key=True)
     department_name: Mapped[str] = mapped_column(String)
     data: Mapped[dict] = mapped_column(JSON)  # all other CSV columns
+    officer_profiles: Mapped[list["OfficerProfile"]] = relationship(
+        back_populates="department"
+    )
+    assignment_history: Mapped[list["AssignmentHistory"]] = relationship(
+        back_populates="department"
+    )
 
 
 class Category(Base):
@@ -122,6 +128,21 @@ class Grievance(Base):
     incident_id: Mapped[int | None] = mapped_column(ForeignKey("incidents.id"), nullable=True)
     closed_by: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    action_executions: Mapped[list["ActionExecution"]] = relationship(
+        back_populates="grievance"
+    )
+    assignment_history: Mapped[list["AssignmentHistory"]] = relationship(
+        back_populates="grievance"
+    )
+    email_notifications: Mapped[list["EmailNotification"]] = relationship(
+        back_populates="grievance"
+    )
+    whatsapp_notifications: Mapped[list["WhatsAppNotification"]] = relationship(
+        back_populates="grievance"
+    )
+    webhook_executions: Mapped[list["WebhookExecution"]] = relationship(
+        back_populates="grievance"
+    )
 
 
 class IntakeDraft(Base):
@@ -195,6 +216,10 @@ class OfficerUser(Base):
     role: Mapped[str] = mapped_column(String)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    officer_profile: Mapped["OfficerProfile | None"] = relationship(
+        back_populates="officer_user",
+        uselist=False,
+    )
 
 
 class OfficerLoginSession(Base):
@@ -241,6 +266,125 @@ class RateLimitBucket(Base):
     bucket_key: Mapped[str] = mapped_column(String, primary_key=True)
     window_started_at: Mapped[float] = mapped_column(Float)
     hits: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class OfficerProfile(Base):
+    __tablename__ = "officer_profiles"
+    __table_args__ = (
+        UniqueConstraint("officer_user_id", name="uq_officer_profile_user"),
+        CheckConstraint(
+            "department_id IS NOT NULL",
+            name="officer_profile_department_required",
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    officer_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("officer_users.id"), nullable=True
+    )
+    username: Mapped[str] = mapped_column(String, unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String)
+    department_id: Mapped[str] = mapped_column(
+        ForeignKey("departments.department_id"), index=True
+    )
+    is_available: Mapped[bool] = mapped_column(
+        Boolean, default=True, index=True
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_mock: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, onupdate=now
+    )
+    officer_user: Mapped["OfficerUser | None"] = relationship(
+        back_populates="officer_profile"
+    )
+    department: Mapped["Department"] = relationship(
+        back_populates="officer_profiles"
+    )
+    assignment_history: Mapped[list["AssignmentHistory"]] = relationship(
+        back_populates="officer_profile"
+    )
+
+
+class ActionExecution(Base):
+    __tablename__ = "action_executions"
+    __table_args__ = (
+        CheckConstraint(
+            "execution_status IN ('PENDING', 'RUNNING', 'SUCCESS', 'FAILED')",
+            name="valid_action_execution_status",
+        ),
+    )
+    action_id: Mapped[str] = mapped_column(String, primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(
+        ForeignKey("grievances.id"), index=True
+    )
+    action_type: Mapped[str] = mapped_column(String, index=True)
+    actor: Mapped[str] = mapped_column(String)
+    idempotency_key: Mapped[str] = mapped_column(
+        String, unique=True, index=True
+    )
+    execution_status: Mapped[str] = mapped_column(
+        String, default="PENDING", index=True
+    )
+    result: Mapped[dict] = mapped_column(JSON, default=dict)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, index=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, onupdate=now
+    )
+    grievance: Mapped["Grievance"] = relationship(
+        back_populates="action_executions"
+    )
+    webhook_executions: Mapped[list["WebhookExecution"]] = relationship(
+        back_populates="action_execution"
+    )
+
+
+class AssignmentHistory(Base):
+    __tablename__ = "assignment_history"
+    __table_args__ = (
+        UniqueConstraint(
+            "grievance_id", "revision", name="uq_assignment_history_revision"
+        ),
+        CheckConstraint(
+            "assignment_type IN ('AUTO', 'MANUAL')",
+            name="valid_assignment_type",
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(
+        ForeignKey("grievances.id"), index=True
+    )
+    department_id: Mapped[str] = mapped_column(
+        ForeignKey("departments.department_id"), index=True
+    )
+    officer_profile_id: Mapped[int | None] = mapped_column(
+        ForeignKey("officer_profiles.id"), nullable=True, index=True
+    )
+    officer_username: Mapped[str | None] = mapped_column(String, nullable=True)
+    assigned_by: Mapped[str] = mapped_column(String)
+    assignment_type: Mapped[str] = mapped_column(String)
+    priority: Mapped[str] = mapped_column(String, default="NORMAL")
+    revision: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    assigned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, index=True
+    )
+    grievance: Mapped["Grievance"] = relationship(
+        back_populates="assignment_history"
+    )
+    department: Mapped["Department"] = relationship(
+        back_populates="assignment_history"
+    )
+    officer_profile: Mapped["OfficerProfile | None"] = relationship(
+        back_populates="assignment_history"
+    )
 
 
 class CaseAssignment(Base):
@@ -294,6 +438,130 @@ class OutboxEvent(Base):
     last_error: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class EmailNotification(Base):
+    __tablename__ = "email_notifications"
+    __table_args__ = (
+        CheckConstraint(
+            "delivery_status IN ('PENDING', 'SENT', 'FAILED')",
+            name="valid_email_delivery_status",
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(
+        ForeignKey("grievances.id"), index=True
+    )
+    recipient: Mapped[str] = mapped_column(String)
+    subject: Mapped[str] = mapped_column(String)
+    message: Mapped[str] = mapped_column(Text)
+    provider: Mapped[str] = mapped_column(String, default="MOCK")
+    delivery_status: Mapped[str] = mapped_column(
+        String, default="PENDING", index=True
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(
+        String, unique=True, index=True
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, onupdate=now
+    )
+    grievance: Mapped["Grievance"] = relationship(
+        back_populates="email_notifications"
+    )
+
+
+class WhatsAppNotification(Base):
+    __tablename__ = "whatsapp_notifications"
+    __table_args__ = (
+        CheckConstraint(
+            "delivery_status IN ('PENDING', 'SENT', 'FAILED')",
+            name="valid_whatsapp_delivery_status",
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(
+        ForeignKey("grievances.id"), index=True
+    )
+    recipient: Mapped[str] = mapped_column(String)
+    message: Mapped[str] = mapped_column(Text)
+    provider: Mapped[str] = mapped_column(String, default="MOCK")
+    delivery_status: Mapped[str] = mapped_column(
+        String, default="PENDING", index=True
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(
+        String, unique=True, index=True
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, onupdate=now
+    )
+    grievance: Mapped["Grievance"] = relationship(
+        back_populates="whatsapp_notifications"
+    )
+
+
+class WebhookExecution(Base):
+    __tablename__ = "webhook_executions"
+    __table_args__ = (
+        CheckConstraint(
+            "provider IN ('MOCK', 'N8N', 'ZAPIER')",
+            name="valid_webhook_provider",
+        ),
+        CheckConstraint(
+            "execution_status IN ('PENDING', 'RUNNING', 'SUCCESS', 'FAILED')",
+            name="valid_webhook_execution_status",
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int | None] = mapped_column(
+        ForeignKey("grievances.id"), nullable=True, index=True
+    )
+    action_execution_id: Mapped[str | None] = mapped_column(
+        ForeignKey("action_executions.action_id"), nullable=True, index=True
+    )
+    provider: Mapped[str] = mapped_column(String, index=True)
+    event_type: Mapped[str] = mapped_column(String, index=True)
+    target_url_host: Mapped[str | None] = mapped_column(String, nullable=True)
+    request_payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    execution_status: Mapped[str] = mapped_column(
+        String, default="PENDING", index=True
+    )
+    execution_result: Mapped[dict] = mapped_column(JSON, default=dict)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    idempotency_key: Mapped[str] = mapped_column(
+        String, unique=True, index=True
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, index=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, onupdate=now
+    )
+    grievance: Mapped["Grievance | None"] = relationship(
+        back_populates="webhook_executions"
+    )
+    action_execution: Mapped["ActionExecution | None"] = relationship(
+        back_populates="webhook_executions"
+    )
 
 
 class DuplicateAssessment(Base):

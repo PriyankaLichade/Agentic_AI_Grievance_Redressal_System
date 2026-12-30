@@ -26,6 +26,7 @@ _ACTIVE_STATUSES = (
     "REOPENED",
     "RESOLUTION_PROPOSED",
 )
+_UNASSIGNED_WORKLOAD_KEY = "__UNASSIGNED__"
 _STAGE_START_ACTION = {
     "ASSIGNED": {"CASE_ASSIGNED", "CASE_CLAIMED"},
     "IN_PROGRESS": {"CASE_WORK_STARTED"},
@@ -96,8 +97,8 @@ def _officer_loads(session: Session) -> dict[str, int]:
     loads: dict[str, int] = defaultdict(int)
     for grievance in active:
         assignment = session.get(CaseAssignment, grievance.id)
-        if assignment and assignment.assignee:
-            loads[assignment.assignee] += 1
+        if assignment:
+            loads[assignment.assignee or _UNASSIGNED_WORKLOAD_KEY] += 1
     return loads
 
 
@@ -140,7 +141,10 @@ def calculate_sla_metrics(
             "officer_load": 0,
         }
     assignee = assignment.assignee if assignment else None
-    officer_load = loads_by_officer.get(assignee, 0) if assignee else 0
+    officer_load = loads_by_officer.get(
+        assignee or _UNASSIGNED_WORKLOAD_KEY,
+        0,
+    )
     expected_days = baseline_days * (1 + min(officer_load, 20) * 0.03)
     elapsed_days = max(
         0.0,

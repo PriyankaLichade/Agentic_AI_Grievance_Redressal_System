@@ -41,6 +41,7 @@ from app.agents.duplicates import (
 from app.agents.intake import IntakeAgent
 from app.agents.policy import evaluate_policy, requires_sensitive_review
 from app.core.audit import write_action_audit, write_ai_audit
+from app.core.assignment_engine import assign_grievance
 from app.core.grievance_service import close_grievance
 from app.core.llm import LLMClient
 from app.core.masking import mask_text
@@ -97,6 +98,7 @@ from app.db.models import (
     install_audit_append_only,
 )
 from app.db.session import SessionLocal, engine
+from app.db.schema_upgrade import ensure_phase2_schema
 from app.db.reindex_memory import ensure_history_index_current
 
 
@@ -169,7 +171,7 @@ def _ensure_additive_columns(database_engine) -> None:
 async def lifespan(application: FastAPI):
     database_engine = getattr(application.state, "database_engine", engine)
     install_audit_append_only(database_engine)
-    Base.metadata.create_all(database_engine)
+    ensure_phase2_schema(database_engine)
     _ensure_additive_columns(database_engine)
     with Session(database_engine) as session:
         seed_demo_users(session)
@@ -1933,24 +1935,23 @@ def reassign_case(
     if department is None:
         raise HTTPException(status_code=422, detail="Department does not exist.")
 
-    assignment = db.get(CaseAssignment, grievance.id)
     category = db.get(Category, grievance.category_id) if grievance.category_id else None
-    next_revision = assignment.revision + 1 if assignment else 1
+    current = db.get(CaseAssignment, grievance.id)
+    assignment = assign_grievance(
+        db,
+        grievance,
+        category,
+        {},
+        sentiment=current.sentiment if current else "unknown",
+        assignment_type="MANUAL",
+        actor=user.username,
+        reason="Supervisor reassigned the case.",
+        requested_department_id=department.department_id,
+        requested_assignee=request.assignee,
+    )
     if assignment is None:
-        assignment = CaseAssignment(
-            grievance_id=grievance.id,
-            priority=category.default_priority if category else "NORMAL",
-            sentiment="unknown",
-            policy_reason="Assignment updated by supervisor.",
-            sla_days=category.sla_days if category else None,
-            revision=next_revision,
-        )
-    assignment.department_id = department.department_id
-    assignment.assignee = request.assignee
-    assignment.revision = next_revision
-    if assignment.sla_days:
-        assignment.due_at = datetime.now(timezone.utc) + timedelta(days=assignment.sla_days)
-    db.add(assignment)
+        raise HTTPException(status_code=409, detail="Assignment could not be created.")
+    next_revision = assignment.revision
     if grievance.status == "SUBMITTED":
         try:
             transition_grievance(
@@ -2006,24 +2007,20 @@ def claim_case(
             detail="A supervisor must set a valid category and department before claiming this case.",
         )
 
-    assignment = db.get(CaseAssignment, grievance.id)
-    revision = assignment.revision + 1 if assignment else 1
+    assignment = assign_grievance(
+        db,
+        grievance,
+        category,
+        {},
+        assignment_type="MANUAL",
+        actor=user.username,
+        reason="Officer claimed the submitted case.",
+        requested_department_id=category.department_id,
+        requested_assignee=user.username,
+    )
     if assignment is None:
-        assignment = CaseAssignment(
-            grievance_id=grievance.id,
-            priority=category.default_priority,
-            sentiment="unknown",
-            policy_reason="Legacy case claimed by an authorized officer.",
-            sla_days=category.sla_days,
-            revision=revision,
-        )
-    assignment.department_id = category.department_id
-    assignment.assignee = user.username
-    assignment.priority = category.default_priority
-    assignment.sla_days = category.sla_days
-    assignment.due_at = datetime.now(timezone.utc) + timedelta(days=category.sla_days)
-    assignment.revision = revision
-    db.add(assignment)
+        raise HTTPException(status_code=409, detail="Assignment could not be created.")
+    revision = assignment.revision
 
     try:
         transition_grievance(
@@ -2138,28 +2135,22 @@ def change_case_category(
     grievance.identity_hiding = grievance.identity_hiding or result["identity_hiding"]
     access.policy_decision = _stricter_decision(access.policy_decision, result["decision"])
 
-    assignment = db.get(CaseAssignment, grievance.id)
-    revision = assignment.revision + 1 if assignment else 1
+    current = db.get(CaseAssignment, grievance.id)
+    assignment = assign_grievance(
+        db,
+        grievance,
+        category,
+        result,
+        sentiment=current.sentiment if current else "unknown",
+        assignment_type="MANUAL",
+        actor=user.username,
+        reason="Category changed; policy supplied the responsible department.",
+        requested_department_id=result["department_id"],
+        requested_assignee=result["assignee"],
+    )
     if assignment is None:
-        assignment = CaseAssignment(
-            grievance_id=grievance.id,
-            priority="NORMAL",
-            sentiment="unknown",
-            policy_reason=result["reason"],
-            revision=revision,
-        )
-    assignment.department_id = result["department_id"]
-    assignment.assignee = result["assignee"]
-    assignment.priority = (
-        "CRITICAL" if result["urgent_alert"] else category.default_priority
-    )
-    assignment.policy_reason = result["reason"]
-    assignment.sla_days = result["sla_days"]
-    assignment.due_at = (
-        datetime.now(timezone.utc) + timedelta(days=result["sla_days"])
-        if result["sla_days"] else None
-    )
-    assignment.revision = revision
+        raise HTTPException(status_code=409, detail="Assignment could not be created.")
+    revision = assignment.revision
     db.add_all([grievance, access, assignment])
 
     if result["department_id"] and grievance.status == "SUBMITTED":

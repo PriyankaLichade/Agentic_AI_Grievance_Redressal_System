@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.status_transitions import transition_grievance
+from app.core.assignment_engine import assign_grievance
 from app.db.models import (
     CaseAssignment,
     Category,
@@ -98,30 +99,23 @@ def assign_after_confirmation(
     sentiment: str,
     adapter: MockOutboundAdapter,
 ) -> CaseAssignment | None:
-    if category is None or not policy_result.get("department_id"):
+    if category is None or not (
+        policy_result.get("department_id")
+        or (category.department_id if category else None)
+    ):
         return None
-
-    now = datetime.now(timezone.utc)
-    sla_days = policy_result.get("sla_days")
-    due_at = now + timedelta(days=sla_days) if isinstance(sla_days, int) else None
-    priority = (
-        "CRITICAL"
-        if policy_result.get("urgent_alert")
-        else str(category.default_priority or "NORMAL").upper()
-    )
-    assignment = CaseAssignment(
-        grievance_id=grievance.id,
-        department_id=policy_result["department_id"],
-        assignee=policy_result.get("assignee"),
-        priority=priority,
+    assignment = assign_grievance(
+        session,
+        grievance,
+        category,
+        policy_result,
         sentiment=sentiment,
-        policy_reason=policy_result["reason"],
-        sla_days=sla_days,
-        due_at=due_at,
-        revision=1,
+        assignment_type="AUTO",
+        actor="AI_SYSTEM",
+        reason=policy_result["reason"],
     )
-    session.add(assignment)
-    session.flush()
+    if assignment is None:
+        return None
 
     if grievance.status == "SUBMITTED":
         transition_grievance(
@@ -130,7 +124,7 @@ def assign_after_confirmation(
             "ASSIGNED",
             actor="AI_SYSTEM",
             action="CASE_ASSIGNED",
-            reasoning="Policy supplied a database-backed department and assignee.",
+            reasoning="Policy supplied a database-backed department and officer routing.",
         )
 
     work_order = enqueue_event(
