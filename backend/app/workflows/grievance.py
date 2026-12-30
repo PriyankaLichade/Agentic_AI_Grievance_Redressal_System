@@ -52,20 +52,23 @@ class GrievanceWorkflow:
         graph.add_edge(START, "Understanding")
         for current, following in zip(self._STAGES, self._STAGES[1:]):
             graph.add_edge(current, following)
+        graph.add_edge("Policy", "Prediction")
         graph.add_conditional_edges(
-            "Policy",
-            self._after_policy,
+            "Prediction",
+            self._after_prediction,
             {"Action": "Action", "ApprovalPending": "ApprovalPending"},
         )
-        graph.add_edge("Action", "Prediction")
-        graph.add_edge("ApprovalPending", "Prediction")
-        graph.add_edge("Prediction", END)
+        graph.add_edge("Action", END)
+        graph.add_edge("ApprovalPending", END)
         self._graph = graph.compile()
 
     def _node(self, stage: str, *, pending: bool = False):
         def run(state: GrievanceWorkflowState) -> dict[str, Any]:
             handler = self._handlers[stage]
-            output = handler(state["context"])
+            handler_context = dict(state["context"])
+            if pending:
+                handler_context["approval_pending"] = True
+            output = handler(handler_context)
             if not isinstance(output, StageOutput):
                 raise TypeError(f"{stage} handler must return StageOutput.")
             statuses = {**state["stage_statuses"], stage: output.status}
@@ -83,6 +86,8 @@ class GrievanceWorkflow:
                 status = "PENDING_HUMAN_REVIEW" if needs_review else "COMPLETED"
             elif pending:
                 status = "PENDING_HUMAN_REVIEW"
+            elif stage == "Action":
+                status = "PENDING_HUMAN_REVIEW" if needs_review else "COMPLETED"
             return {
                 "context": context,
                 "results": results,
@@ -94,7 +99,7 @@ class GrievanceWorkflow:
         return run
 
     @staticmethod
-    def _after_policy(state: GrievanceWorkflowState) -> str:
+    def _after_prediction(state: GrievanceWorkflowState) -> str:
         return "ApprovalPending" if state["requires_human_review"] else "Action"
 
     def invoke(self, context: dict[str, Any]) -> GrievanceWorkflowState:

@@ -217,6 +217,15 @@ export type SlaAlert = {
   reference_no: string;
   stage: string;
   risk_state: "AT_RISK" | "BREACHED";
+  risk_level: "Low" | "Medium" | "High" | "Critical";
+  breach_risk_score: number;
+  prediction_reasons: string[];
+  recommended_action: string;
+  configured_sla_days: number | null;
+  remaining_days: number | null;
+  estimated_resolution_days: number | null;
+  prediction_timestamp: string | null;
+  alert_status: "ACTIVE" | "ACKNOWLEDGED" | "ESCALATED";
   elapsed_days: number;
   expected_days: number;
   historical_sample_size: number;
@@ -235,8 +244,24 @@ export type RecurrenceSignal = {
   period_end: string;
   case_count: number;
   incident_count: number;
+  recurrence_type: "DUPLICATE_CLUSTER" | "RECURRING_AFTER_RESOLUTION" | "CHRONIC_PATTERN" | "UNKNOWN";
+  related_grievance_ids: string[];
+  recurrence_risk_level: "Low" | "Medium" | "High" | "Critical";
+  supporting_reasons: string[];
   acknowledged_by: string | null;
   acknowledged_at: string | null;
+};
+
+export type DepartmentInsight = {
+  department_id: string;
+  department_name: string;
+  pending_backlog: number;
+  high_risk_cases: number;
+  critical_risk_cases: number;
+  historical_average_days: number | null;
+  sla_breach_rate: number | null;
+  recurrence_signals: number;
+  recommendation: string;
 };
 
 async function request<T>(
@@ -443,6 +468,10 @@ export const api = {
       { method: "POST" },
       token,
     ),
+  departmentInsights: (token: string) =>
+    request<DepartmentInsight[]>("/officer/insights/departments", {
+      method: "GET",
+    }, token),
   reassignCase: (
     referenceNo: string,
     token: string,

@@ -22,6 +22,7 @@ from app.agents.intake import (
 from app.core.llm import LLMUnavailable
 from app.core import tracing
 from app.db.models import (
+    ActionApproval,
     AuditLog,
     Base,
     Category,
@@ -446,6 +447,28 @@ def test_llm_failure_keeps_draft_and_routes_confirmed_ticket_to_human(api_factor
             assert ticket.original_text == SOURCE
             assert ticket.status == "SUBMITTED"
             assert access.llm_failed is True
+            assert access.policy_decision == "HUMAN_REVIEW"
+
+
+def test_prediction_failure_keeps_ticket_and_routes_to_human(api_factory, monkeypatch):
+    def fail_prediction(*_args, **_kwargs):
+        raise RuntimeError("synthetic prediction failure")
+
+    monkeypatch.setattr(main_module._predictive_agent, "predict", fail_prediction)
+    with api_factory(FakeLLM()) as (client, engine):
+        started = start_draft(client)
+        confirmed = client.post(
+            f"/intake/drafts/{started['draft']['draft_id']}/confirm",
+            headers={"Authorization": f"Bearer {started['access_token']}"},
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["workflow_status"] == "PENDING_HUMAN_REVIEW"
+        assert confirmed.json()["workflow_stages"]["Prediction"] == "UNKNOWN"
+        with Session(engine) as session:
+            assert session.scalar(select(func.count()).select_from(Grievance)) == 1
+            approval = session.scalar(select(ActionApproval))
+            assert approval is not None and approval.status == "PENDING"
+            access = session.scalar(select(TicketAccess))
             assert access.policy_decision == "HUMAN_REVIEW"
 
 

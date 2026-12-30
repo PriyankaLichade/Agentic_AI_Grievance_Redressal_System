@@ -1,10 +1,10 @@
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.agents.predictive import PredictiveAgent, PredictiveRequest
-from app.db.models import Base, Category, Grievance, History
+from app.db.models import Base, Category, Grievance, History, PredictionAssessment
 
 
 def _category(session, *, sla_days=4):
@@ -49,12 +49,22 @@ def test_prediction_uses_category_sla_and_discloses_no_history():
             reference_no=grievance.reference_no,
             as_of=grievance.created_at + timedelta(days=1),
         ))
+        assessment = session.scalar(select(PredictionAssessment))
 
     assert result.prediction_type == "RULE_BASELINE"
     assert result.baseline_source == "CATEGORY_SLA"
     assert result.expected_days == 4
     assert result.data_sufficiency == "NO_HISTORY"
     assert "not a trained" in result.limitations[0]
+    assert result.risk_level == "Low"
+    assert result.breach_risk_score == 0.125
+    assert result.configured_sla_duration == 4
+    assert result.remaining_sla_duration == 3
+    assert result.estimated_resolution_duration == 4
+    assert result.prediction_reasons
+    assert result.recommended_action == "Continue monitoring."
+    assert result.prediction_timestamp.tzinfo is not None
+    assert assessment.reference_no == grievance.reference_no
 
 
 def test_prediction_uses_historical_p80_and_flags_at_risk():
@@ -87,6 +97,8 @@ def test_prediction_uses_historical_p80_and_flags_at_risk():
     assert result.historical_sample_size == 3
     assert result.expected_days == 4
     assert result.risk_state == "AT_RISK"
+    assert result.risk_level == "High"
+    assert result.breach_risk_score == 0.85
     assert result.escalation_recommended is True
     assert result.human_review_required is True
 
@@ -106,3 +118,5 @@ def test_prediction_returns_unknown_when_no_sla_source_exists():
     assert result.baseline_source == "NO_DATA"
     assert result.expected_days is None
     assert result.human_review_required is True
+    assert result.risk_level == "Medium"
+    assert result.breach_risk_score == 0.5

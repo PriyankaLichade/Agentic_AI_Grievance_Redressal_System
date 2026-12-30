@@ -347,6 +347,46 @@ def test_recurrence_counts_distinct_incidents_not_duplicate_references(db):
     assert len(signals) == 1
     assert signals[0].case_count == 4
     assert signals[0].incident_count == 3
+    assert signals[0].recurrence_type == "CHRONIC_PATTERN"
+    assert set(signals[0].related_grievance_ids) == {
+        "DUP-1", "DUP-2", "REC-0", "REC-1"
+    }
+
+
+def test_recurrence_distinguishes_duplicate_cluster(db):
+    now = datetime.now(timezone.utc)
+    incident = Incident(created_at=now)
+    db.add(incident)
+    db.flush()
+    db.add_all([
+        Grievance(
+            reference_no="CLUSTER-1",
+            original_text="Same issue",
+            category_id="CAT",
+            location={"value": "Ward 9", "verified": True},
+            status="SUBMITTED",
+            sensitive=False,
+            incident_id=incident.id,
+            created_at=now,
+        ),
+        Grievance(
+            reference_no="CLUSTER-2",
+            original_text="Same issue",
+            category_id="CAT",
+            location={"value": "Ward 9", "verified": True},
+            status="SUBMITTED",
+            sensitive=False,
+            incident_id=incident.id,
+            created_at=now,
+        ),
+    ])
+    db.commit()
+
+    run_sla_monitor(db, now=now)
+    signal = db.scalar(select(RecurrenceSignal))
+    assert signal.recurrence_type == "DUPLICATE_CLUSTER"
+    assert signal.incident_count == 1
+    assert signal.case_count == 2
 
 
 def test_additive_schema_upgrade_keeps_existing_grievance_rows(tmp_path):

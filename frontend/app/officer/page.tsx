@@ -11,6 +11,7 @@ import {
   OfficerCaseDetail,
   OfficerSession,
   RecurrenceSignal,
+  DepartmentInsight,
   SlaAlert,
 } from "../lib/api";
 
@@ -23,6 +24,7 @@ export default function OfficerPage() {
   const [approvalAssignees, setApprovalAssignees] = useState<Record<string, string>>({});
   const [slaAlerts, setSlaAlerts] = useState<SlaAlert[]>([]);
   const [recurrenceSignals, setRecurrenceSignals] = useState<RecurrenceSignal[]>([]);
+  const [departmentInsights, setDepartmentInsights] = useState<DepartmentInsight[]>([]);
   const [testClockEnabled, setTestClockEnabled] = useState(false);
   const [testClockValue, setTestClockValue] = useState("");
   const [selected, setSelected] = useState<OfficerCaseDetail | null>(null);
@@ -85,11 +87,12 @@ export default function OfficerPage() {
     role: OfficerSession["role"] = session?.role ?? "officer",
   ) {
     try {
-      const [clock, sla, recurrence, pendingApprovals] = await Promise.all([
+      const [clock, sla, recurrence, pendingApprovals, insights] = await Promise.all([
         api.slaClock(token),
         api.slaAlerts(token),
         api.recurrenceSignals(token),
         role === "supervisor" ? api.officerApprovals(token) : Promise.resolve([]),
+        role === "supervisor" ? api.departmentInsights(token) : Promise.resolve([]),
       ]);
       setTestClockEnabled(clock.enabled);
       if (clock.frozen_at) {
@@ -98,6 +101,7 @@ export default function OfficerPage() {
       setSlaAlerts(sla.alerts);
       setRecurrenceSignals(recurrence);
       setApprovals(pendingApprovals);
+      setDepartmentInsights(insights);
     } catch (requestError) {
       setError(
         requestError instanceof Error
@@ -173,6 +177,7 @@ export default function OfficerPage() {
       setApprovals([]);
       setSlaAlerts([]);
       setRecurrenceSignals([]);
+      setDepartmentInsights([]);
       setBusy(false);
     }
   }
@@ -462,12 +467,30 @@ export default function OfficerPage() {
             {slaAlerts.map((alert) => (
               <article className="rounded-xl bg-slate-50 p-3 text-sm" key={alert.id}>
                 <p className="font-semibold">
-                  {alert.risk_state.replaceAll("_", " ")} · {alert.reference_no}
+                  {alert.risk_level} · {alert.risk_state.replaceAll("_", " ")} ·{" "}
+                  {alert.reference_no}
                 </p>
                 <p className="text-xs text-slate-600">
                   {alert.stage.replaceAll("_", " ")} · {alert.elapsed_days.toFixed(1)} /{" "}
                   {alert.expected_days.toFixed(1)} days · sample{" "}
                   {alert.historical_sample_size} · load {alert.officer_load}
+                </p>
+                <p className="mt-1 text-xs font-semibold text-slate-700">
+                  Heuristic breach score: {alert.breach_risk_score.toFixed(2)}
+                  {alert.remaining_days !== null
+                    ? ` · remaining: ${alert.remaining_days.toFixed(1)} days`
+                    : ""}
+                  {alert.alert_status ? ` · status: ${alert.alert_status}` : ""}
+                </p>
+                {alert.prediction_reasons.length > 0 && (
+                  <ul className="mt-2 list-inside list-disc text-xs text-slate-600">
+                    {alert.prediction_reasons.slice(0, 3).map((reason, index) => (
+                      <li key={`${alert.id}-${index}`}>{reason}</li>
+                    ))}
+                  </ul>
+                )}
+                <p className="mt-2 text-xs font-semibold text-emerald-900">
+                  Recommended: {alert.recommended_action}
                 </p>
                 <div className="mt-2 flex gap-3 text-xs">
                   {!alert.acknowledged_at && (
@@ -512,6 +535,47 @@ export default function OfficerPage() {
           </div>
         </section>
 
+        {session.role === "supervisor" && (
+          <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm xl:col-span-3">
+            <h2 className="font-bold">Department bottleneck insights</h2>
+            {departmentInsights.length === 0 ? (
+              <p className="mt-3 text-sm text-slate-500">
+                No department insight data is available.
+              </p>
+            ) : (
+              <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                {departmentInsights.map((insight) => (
+                  <article
+                    className="rounded-xl bg-slate-50 p-3 text-sm"
+                    key={insight.department_id}
+                  >
+                    <p className="font-semibold">{insight.department_name}</p>
+                    <p className="mt-1 text-xs text-slate-600">
+                      Backlog {insight.pending_backlog} · High {insight.high_risk_cases} ·
+                      Critical {insight.critical_risk_cases}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-600">
+                      Historical average{" "}
+                      {insight.historical_average_days === null
+                        ? "unknown"
+                        : `${insight.historical_average_days.toFixed(1)} days`}
+                      {" · SLA breach "}
+                      {insight.sla_breach_rate === null
+                        ? "unknown"
+                        : `${(insight.sla_breach_rate * 100).toFixed(1)}%`}
+                      {" · recurrence "}
+                      {insight.recurrence_signals}
+                    </p>
+                    <p className="mt-2 text-xs font-semibold text-emerald-900">
+                      {insight.recommendation}
+                    </p>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
         <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
           <h2 className="font-bold">Recurrence signals ({recurrenceSignals.length})</h2>
           <div className="mt-3 max-h-64 space-y-2 overflow-y-auto">
@@ -529,6 +593,15 @@ export default function OfficerPage() {
                   {signal.incident_count} distinct incidents ({signal.case_count} reports)
                   · {signal.period_start} to {signal.period_end}
                 </p>
+                <p className="mt-1 text-xs font-semibold text-slate-700">
+                  {signal.recurrence_type.replaceAll("_", " ")} ·{" "}
+                  {signal.recurrence_risk_level} risk
+                </p>
+                {signal.supporting_reasons.length > 0 && (
+                  <p className="mt-1 text-xs text-slate-600">
+                    {signal.supporting_reasons[0]}
+                  </p>
+                )}
                 {!signal.acknowledged_at ? (
                   <button
                     className="mt-2 text-xs font-semibold text-emerald-800 underline"

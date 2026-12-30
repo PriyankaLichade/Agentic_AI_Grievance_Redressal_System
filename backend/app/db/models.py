@@ -353,6 +353,23 @@ class SlaAlert(Base):
     grievance_id: Mapped[int] = mapped_column(ForeignKey("grievances.id"), index=True)
     stage: Mapped[str] = mapped_column(String)
     risk_state: Mapped[str] = mapped_column(String)
+    risk_level: Mapped[str] = mapped_column(String, default="Medium")
+    breach_risk_score: Mapped[float] = mapped_column(Float, default=0.0)
+    prediction_reasons: Mapped[list] = mapped_column(JSON, default=list)
+    recommended_action: Mapped[str] = mapped_column(Text, default="")
+    configured_sla_days: Mapped[float | None] = mapped_column(Float, nullable=True)
+    remaining_days: Mapped[float | None] = mapped_column(Float, nullable=True)
+    estimated_resolution_days: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prediction_timestamp: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    alert_status: Mapped[str] = mapped_column(String, default="ACTIVE")
+    cooldown_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_alert_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     elapsed_days: Mapped[float] = mapped_column(Float)
     expected_days: Mapped[float] = mapped_column(Float)
     historical_sample_size: Mapped[int] = mapped_column(Integer, default=0)
@@ -364,6 +381,44 @@ class SlaAlert(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now, onupdate=now
+    )
+
+
+class PredictionAssessment(Base):
+    __tablename__ = "prediction_assessments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(
+        ForeignKey("grievances.id"), index=True
+    )
+    reference_no: Mapped[str] = mapped_column(String)
+    risk_state: Mapped[str] = mapped_column(String)
+    risk_level: Mapped[str] = mapped_column(String)
+    breach_risk_score: Mapped[float] = mapped_column(Float)
+    prediction_method: Mapped[str] = mapped_column(String)
+    baseline_source: Mapped[str] = mapped_column(String)
+    configured_sla_duration: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    elapsed_days: Mapped[float | None] = mapped_column(Float, nullable=True)
+    remaining_sla_duration: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    estimated_resolution_duration: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    expected_days: Mapped[float | None] = mapped_column(Float, nullable=True)
+    historical_sample_size: Mapped[int] = mapped_column(Integer)
+    officer_load: Mapped[int] = mapped_column(Integer)
+    data_sufficiency: Mapped[str] = mapped_column(String)
+    prediction_reasons: Mapped[list] = mapped_column(JSON, default=list)
+    recommended_action: Mapped[str] = mapped_column(Text)
+    explanation: Mapped[str] = mapped_column(Text)
+    limitations: Mapped[list] = mapped_column(JSON, default=list)
+    prediction_timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True)
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now
     )
 
 
@@ -391,6 +446,10 @@ class RecurrenceSignal(Base):
     period_end: Mapped[date] = mapped_column(Date)
     case_count: Mapped[int] = mapped_column(Integer, default=0)
     incident_count: Mapped[int] = mapped_column(Integer, default=0)
+    recurrence_type: Mapped[str] = mapped_column(String, default="UNKNOWN")
+    related_grievance_ids: Mapped[list] = mapped_column(JSON, default=list)
+    recurrence_risk_level: Mapped[str] = mapped_column(String, default="Medium")
+    supporting_reasons: Mapped[list] = mapped_column(JSON, default=list)
     acknowledged_by: Mapped[str | None] = mapped_column(String, nullable=True)
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(

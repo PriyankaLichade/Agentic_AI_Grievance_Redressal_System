@@ -2,6 +2,8 @@ import asyncio
 import hashlib
 import hmac
 import math
+import logging
+import os
 import secrets
 import time
 from contextlib import asynccontextmanager, suppress
@@ -11,7 +13,7 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.auth import router as citizen_auth_router
@@ -25,13 +27,21 @@ from app.agents.action import (
     enqueue_event,
     retry_event,
 )
+from app.agents.case_memory import CaseMemory, PolicyView, Principal, Settings
+from app.agents.case_memory.api import create_router
+from app.agents.case_memory.embeddings import E5Embedder
+from app.agents.case_memory.store import PostgresStore
 from app.agents.grouping import GroupingAgent, GroupingRequest
 from app.agents.duplicates import (
     group_case_with_candidate,
     ungroup_case,
 )
 from app.agents.intake import IntakeAgent, UnderstandingRequest
-from app.agents.predictive import PredictiveAgent, PredictiveRequest
+from app.agents.predictive import (
+    PredictiveAgent,
+    PredictiveRequest,
+    PredictiveResult,
+)
 from app.agents.retrieval import RetrievalAgent, RetrievalRequest
 from app.agents.verification import VerificationAgent, VerificationRequest
 from app.workflows.grievance import GrievanceWorkflow, StageOutput
@@ -80,10 +90,12 @@ from app.db.models import (
     Department,
     DuplicateAssessment,
     Grievance,
+    History,
     IntakeDraft,
     IntakeTraceState,
     OfficerUser,
     OutboxEvent,
+    PredictionAssessment,
     RecurrenceSignal,
     ResolutionProposal,
     SlaAlert,
@@ -100,6 +112,7 @@ async def lifespan(application: FastAPI):
     database_engine = getattr(application.state, "database_engine", engine)
     install_audit_append_only(database_engine)
     Base.metadata.create_all(database_engine)
+    _ensure_additive_columns(database_engine)
     with Session(database_engine) as session:
         seed_demo_users(session)
     monitor_task = None
@@ -144,9 +157,52 @@ def _memory_embedder() -> tuple[EmbeddingProvider | None, str | None]:
     return embedder, None
 
 
+def _ensure_additive_columns(database_engine) -> None:
+    additions = {
+        "sla_alerts": {
+            "risk_level": "VARCHAR DEFAULT 'Medium'",
+            "breach_risk_score": "FLOAT DEFAULT 0",
+            "prediction_reasons": "JSON",
+            "recommended_action": "TEXT DEFAULT ''",
+            "configured_sla_days": "FLOAT",
+            "remaining_days": "FLOAT",
+            "estimated_resolution_days": "FLOAT",
+            "prediction_timestamp": "TIMESTAMP",
+            "alert_status": "VARCHAR DEFAULT 'ACTIVE'",
+            "cooldown_until": "TIMESTAMP",
+            "last_alert_at": "TIMESTAMP",
+        },
+        "recurrence_signals": {
+            "recurrence_type": "VARCHAR DEFAULT 'UNKNOWN'",
+            "related_grievance_ids": "JSON",
+            "recurrence_risk_level": "VARCHAR DEFAULT 'Medium'",
+            "supporting_reasons": "JSON",
+        },
+    }
+    inspector = inspect(database_engine)
+    with database_engine.begin() as connection:
+        for table_name, columns in additions.items():
+            if not inspector.has_table(table_name):
+                continue
+            existing = {
+                column["name"] for column in inspector.get_columns(table_name)
+            }
+            for name, sql_type in columns.items():
+                if name not in existing:
+                    connection.execute(text(
+                        f"ALTER TABLE {table_name} ADD COLUMN {name} {sql_type}"
+                    ))
+
+
 async def _sla_monitor_loop(database_engine):
     while True:
-        await asyncio.to_thread(_monitor_with_engine, database_engine)
+        try:
+            await asyncio.to_thread(_monitor_with_engine, database_engine)
+        except Exception as error:
+            logger.error(
+                "sla_monitor_failed",
+                extra={"error_type": type(error).__name__},
+            )
         await asyncio.sleep(config.SLA_MONITOR_INTERVAL_SECONDS)
 
 
@@ -277,6 +333,63 @@ def require_roles(*roles: str):
     return check_role
 
 
+class _LazyCaseMemory:
+    def __init__(self):
+        self.memory = None
+
+    def _load(self):
+        if self.memory is not None:
+            return self.memory
+        dsn = os.getenv("CM_DATABASE_URL", "").strip()
+        if not dsn:
+            raise RuntimeError("CM_DATABASE_URL is not configured.")
+        embedder = E5Embedder(
+            os.getenv("CM_MODEL", "intfloat/multilingual-e5-base")
+        )
+        store = PostgresStore(dsn, embedder.dim)
+        store.create_schema()
+        self.memory = CaseMemory(store, embedder, Settings.from_env())
+        return self.memory
+
+    def search(self, query, policy, principal):
+        return self._load().search(query, policy, principal)
+
+    def index(self, cases):
+        return self._load().index(cases)
+
+
+def get_case_memory_principal(
+    user: OfficerUser = Depends(current_officer),
+) -> Principal:
+    role = "supervisor" if user.role == "supervisor" else "officer"
+    return Principal(role, str(user.id))
+
+
+def get_case_memory_policy(db: Session = Depends(get_db)) -> PolicyView:
+    rows = db.scalars(select(Category)).all()
+    category_ids = {row.category_id for row in rows}
+    protected_ids = {
+        row.category_id
+        for row in rows
+        if row.sensitive or row.identity_hiding
+    }
+    sla_days = {row.category_id: row.sla_days for row in rows}
+    return PolicyView(
+        "repo-active",
+        frozenset(category_ids),
+        frozenset(protected_ids),
+        sla_days,
+    )
+
+
+if os.getenv("CM_DATABASE_URL", "").strip():
+    app.include_router(create_router(
+        _LazyCaseMemory(),
+        get_case_memory_principal,
+        get_case_memory_policy,
+    ))
+
+
 def _agent() -> IntakeAgent:
     return getattr(app.state, "intake_agent", _intake_agent)
 
@@ -286,6 +399,7 @@ _verification_agent = VerificationAgent()
 _retrieval_agent = RetrievalAgent()
 _grouping_agent = GroupingAgent()
 _predictive_agent = PredictiveAgent()
+logger = logging.getLogger(__name__)
 _action_agent = ActionAgent()
 _default_action_adapter = MockOutboundAdapter()
 
@@ -831,6 +945,10 @@ def confirm_intake_draft(
 
     def run_action(_context: dict) -> StageOutput:
         policy_result = workflow_values["Policy"]
+        approval_pending = bool(_context.get("approval_pending"))
+        action_decision = (
+            "HUMAN_REVIEW" if approval_pending else policy_result["decision"]
+        )
         db.add(TicketAccess(
             ticket_id=grievance.id,
             access_token_hash=hashlib.sha256(ticket_token.encode("utf-8")).hexdigest(),
@@ -838,7 +956,7 @@ def confirm_intake_draft(
             description=draft.description,
             urgency=draft.urgency,
             location_verified=bool(draft.location and draft.location.get("verified")),
-            policy_decision=policy_result["decision"],
+            policy_decision=action_decision,
             confidence=draft.confidence,
             llm_failed=draft.llm_failed,
             safety_flags=draft.safety_flags,
@@ -857,7 +975,7 @@ def confirm_intake_draft(
                 department_id=policy_result.get("department_id"),
                 assignee=policy_result.get("assignee"),
                 sla_days=policy_result.get("sla_days"),
-                decision=policy_result["decision"],
+                decision=action_decision,
                 sensitive=grievance.sensitive,
                 urgent_alert=policy_result.get("urgent_alert", False),
                 sentiment=selected_issue.get("sentiment", "unknown"),
@@ -892,14 +1010,62 @@ def confirm_intake_draft(
         )
 
     def run_prediction(_context: dict) -> StageOutput:
-        prediction_result = _predictive_agent.predict(
-            db,
-            PredictiveRequest(
-                grievance_id=grievance.id,
+        try:
+            prediction_result = _predictive_agent.predict(
+                db,
+                PredictiveRequest(
+                    grievance_id=grievance.id,
+                    reference_no=grievance.reference_no,
+                    as_of=effective_now(db),
+                ),
+            )
+        except Exception as error:
+            logger.error(
+                "predictive_agent_failed",
+                extra={"error_type": type(error).__name__},
+            )
+            prediction_result = PredictiveResult(
                 reference_no=grievance.reference_no,
-                as_of=effective_now(db),
-            ),
-        )
+                risk_state="UNKNOWN",
+                risk_level="Medium",
+                breach_risk_score=0.5,
+                baseline_source="NO_DATA",
+                elapsed_days=None,
+                expected_days=None,
+                configured_sla_duration=None,
+                remaining_sla_duration=None,
+                estimated_resolution_duration=None,
+                historical_sample_size=0,
+                officer_load=0,
+                data_sufficiency="NO_HISTORY",
+                explanation=(
+                    "Prediction unavailable; manual SLA review is required."
+                ),
+                prediction_reasons=["Predictive agent failed."],
+                recommended_action=(
+                    "Escalate to the authorized supervisor for manual SLA review."
+                ),
+                prediction_timestamp=datetime.now(timezone.utc),
+                escalation_recommended=True,
+                human_review_required=True,
+                limitations=[
+                    "Prediction agent unavailable; no automated SLA estimate was produced.",
+                ],
+                latency_ms=0,
+            )
+            write_ai_audit(
+                db,
+                "SLA_RISK_PREDICTED",
+                None,
+                "Prediction unavailable; manual SLA review required.",
+                model="sla-baseline",
+                reference_no=reference_no,
+            )
+            return StageOutput(
+                "UNKNOWN",
+                prediction_result,
+                requires_human_review=True,
+            )
         write_ai_audit(
             db, "SLA_RISK_PREDICTED", None,
             f"{prediction_result.risk_state}; {prediction_result.baseline_source}; "
@@ -1721,6 +1887,15 @@ def sla_alert_queue(
             "reference_no": grievance.reference_no,
             "stage": alert.stage,
             "risk_state": alert.risk_state,
+            "risk_level": alert.risk_level,
+            "breach_risk_score": alert.breach_risk_score,
+            "prediction_reasons": list(alert.prediction_reasons or []),
+            "recommended_action": alert.recommended_action,
+            "configured_sla_days": alert.configured_sla_days,
+            "remaining_days": alert.remaining_days,
+            "estimated_resolution_days": alert.estimated_resolution_days,
+            "prediction_timestamp": alert.prediction_timestamp,
+            "alert_status": alert.alert_status,
             "elapsed_days": alert.elapsed_days,
             "expected_days": alert.expected_days,
             "historical_sample_size": alert.historical_sample_size,
@@ -1735,6 +1910,174 @@ def sla_alert_queue(
         "label": "TEST CLOCK ACTIVE" if clock and clock.enabled else None,
         "effective_now": effective_now(db),
         "alerts": rows,
+    }
+
+
+@app.get("/officer/insights/departments")
+def department_bottleneck_insights(
+    user: OfficerUser = Depends(require_roles("supervisor")),
+    db: Session = Depends(get_db),
+):
+    departments = db.scalars(
+        select(Department).order_by(Department.department_name)
+    ).all()
+    active_statuses = {
+        "SUBMITTED", "ASSIGNED", "IN_PROGRESS", "REOPENED",
+        "RESOLUTION_PROPOSED",
+    }
+    rows = []
+    for department in departments:
+        categories = db.scalars(
+            select(Category).where(Category.department_id == department.department_id)
+        ).all()
+        category_ids = {category.category_id for category in categories}
+        assignments = db.scalars(
+            select(CaseAssignment).where(
+                CaseAssignment.department_id == department.department_id
+            )
+        ).all()
+        grievance_ids = {assignment.grievance_id for assignment in assignments}
+        pending = db.scalars(
+            select(Grievance).where(
+                Grievance.id.in_(grievance_ids),
+                Grievance.status.in_(active_statuses),
+            )
+        ).all() if grievance_ids else []
+        alert_rows = db.scalars(
+            select(SlaAlert)
+            .join(Grievance, SlaAlert.grievance_id == Grievance.id)
+            .join(CaseAssignment, CaseAssignment.grievance_id == Grievance.id)
+            .where(
+                CaseAssignment.department_id == department.department_id,
+                SlaAlert.risk_level.in_(("High", "Critical")),
+                SlaAlert.alert_status == "ACTIVE",
+            )
+        ).all()
+        history_rows = db.scalars(
+            select(History).where(
+                History.category_id.in_(category_ids),
+                History.resolution_date.is_not(None),
+            )
+        ).all() if category_ids else []
+        durations = []
+        breached = 0
+        for history in history_rows:
+            duration = (history.resolution_date - history.submission_date).days
+            durations.append(duration)
+            category = next(
+                (item for item in categories if item.category_id == history.category_id),
+                None,
+            )
+            if category and duration > category.sla_days:
+                breached += 1
+        recurrence_count = db.scalar(
+            select(func.count()).select_from(RecurrenceSignal).where(
+                RecurrenceSignal.category_id.in_(category_ids),
+                RecurrenceSignal.incident_count >= config.RECURRENCE_MIN_CASES,
+            )
+        ) if category_ids else 0
+        avg_days = (
+            round(sum(durations) / len(durations), 2)
+            if durations else None
+        )
+        breach_rate = (
+            round(breached / len(durations), 4)
+            if durations else None
+        )
+        high_risk = sum(
+            alert.risk_level == "High" for alert in alert_rows
+        )
+        critical_risk = sum(
+            alert.risk_level == "Critical" for alert in alert_rows
+        )
+        if critical_risk:
+            recommendation = "Review critical-risk cases immediately."
+        elif high_risk:
+            recommendation = "Review high-risk cases and intervene before SLA breach."
+        elif pending and len(pending) >= 10:
+            recommendation = "Review department backlog and officer workload."
+        elif recurrence_count:
+            recommendation = "Investigate recurring department-level service failures."
+        else:
+            recommendation = "Continue monitoring."
+        rows.append({
+            "department_id": department.department_id,
+            "department_name": department.department_name,
+            "pending_backlog": len(pending),
+            "high_risk_cases": high_risk,
+            "critical_risk_cases": critical_risk,
+            "historical_average_days": avg_days,
+            "sla_breach_rate": breach_rate,
+            "recurrence_signals": recurrence_count or 0,
+            "recommendation": recommendation,
+        })
+    return rows
+
+
+@app.get("/officer/cases/{reference_no}/prediction")
+def officer_prediction_assessment(
+    reference_no: str,
+    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    if grievance.sensitive and user.role != "supervisor":
+        raise HTTPException(
+            status_code=403,
+            detail="Sensitive case predictions require a supervisor.",
+        )
+    assessment = db.scalar(
+        select(PredictionAssessment)
+        .where(PredictionAssessment.reference_no == reference_no)
+        .order_by(
+            PredictionAssessment.prediction_timestamp.desc(),
+            PredictionAssessment.id.desc(),
+        )
+        .limit(1)
+    )
+    if assessment is None:
+        _predictive_agent.predict(
+            db,
+            PredictiveRequest(
+                grievance_id=grievance.id,
+                reference_no=reference_no,
+                as_of=effective_now(db),
+            ),
+        )
+        db.commit()
+        assessment = db.scalar(
+            select(PredictionAssessment)
+            .where(PredictionAssessment.reference_no == reference_no)
+            .order_by(
+                PredictionAssessment.prediction_timestamp.desc(),
+                PredictionAssessment.id.desc(),
+            )
+            .limit(1)
+        )
+    if assessment is None:
+        raise HTTPException(status_code=500, detail="Prediction assessment unavailable.")
+    return {
+        "reference_no": assessment.reference_no,
+        "risk_state": assessment.risk_state,
+        "risk_level": assessment.risk_level,
+        "breach_risk_score": assessment.breach_risk_score,
+        "prediction_method": assessment.prediction_method,
+        "baseline_source": assessment.baseline_source,
+        "configured_sla_duration": assessment.configured_sla_duration,
+        "elapsed_days": assessment.elapsed_days,
+        "remaining_sla_duration": assessment.remaining_sla_duration,
+        "estimated_resolution_duration": (
+            assessment.estimated_resolution_duration
+        ),
+        "expected_days": assessment.expected_days,
+        "historical_sample_size": assessment.historical_sample_size,
+        "officer_load": assessment.officer_load,
+        "data_sufficiency": assessment.data_sufficiency,
+        "prediction_reasons": list(assessment.prediction_reasons or []),
+        "recommended_action": assessment.recommended_action,
+        "explanation": assessment.explanation,
+        "limitations": list(assessment.limitations or []),
+        "prediction_timestamp": assessment.prediction_timestamp,
     }
 
 
@@ -1753,6 +2096,7 @@ def acknowledge_sla_alert(
     if alert.acknowledged_at is None:
         alert.acknowledged_by = user.username
         alert.acknowledged_at = datetime.now(timezone.utc)
+        alert.alert_status = "ACKNOWLEDGED"
         db.add(alert)
         write_action_audit(
             db, user.username, "SLA_ALERT_ACKNOWLEDGED", grievance.reference_no,
@@ -1764,6 +2108,7 @@ def acknowledge_sla_alert(
         "risk_state": alert.risk_state,
         "acknowledged_by": alert.acknowledged_by,
         "acknowledged_at": alert.acknowledged_at,
+        "alert_status": alert.alert_status,
     }
 
 
@@ -1782,6 +2127,7 @@ def escalate_sla_alert(
     if alert.escalated_at is None:
         alert.escalated_by = user.username
         alert.escalated_at = datetime.now(timezone.utc)
+        alert.alert_status = "ESCALATED"
         db.add(alert)
         write_action_audit(
             db, user.username, "SLA_ALERT_ESCALATED", grievance.reference_no,
@@ -1793,6 +2139,7 @@ def escalate_sla_alert(
         "risk_state": alert.risk_state,
         "escalated_by": alert.escalated_by,
         "escalated_at": alert.escalated_at,
+        "alert_status": alert.alert_status,
     }
 
 
@@ -1815,6 +2162,12 @@ def recurrence_queue(
             "period_end": signal.period_end,
             "case_count": signal.case_count,
             "incident_count": signal.incident_count,
+            "recurrence_type": signal.recurrence_type,
+            "related_grievance_ids": list(
+                signal.related_grievance_ids or []
+            ),
+            "recurrence_risk_level": signal.recurrence_risk_level,
+            "supporting_reasons": list(signal.supporting_reasons or []),
             "acknowledged_by": signal.acknowledged_by,
             "acknowledged_at": signal.acknowledged_at,
         }

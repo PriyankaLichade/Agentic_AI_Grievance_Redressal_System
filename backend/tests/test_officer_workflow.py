@@ -169,6 +169,23 @@ def login(client, role):
     }
 
 
+def test_department_bottleneck_insights_require_supervisor(workflow_factory):
+    with workflow_factory() as (client, _engine, _adapter):
+        officer_headers = login(client, "officer")
+        supervisor_headers = login(client, "supervisor")
+        denied = client.get(
+            "/officer/insights/departments",
+            headers=officer_headers,
+        )
+        assert denied.status_code == 403
+        response = client.get(
+            "/officer/insights/departments",
+            headers=supervisor_headers,
+        )
+        assert response.status_code == 200, response.text
+        assert isinstance(response.json(), list)
+
+
 def submit_ticket(client):
     draft = client.post(
         "/intake/drafts",

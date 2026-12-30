@@ -168,23 +168,28 @@ def _record_sla_alerts(
     duration_samples: dict[str, list[int]],
     officer_loads: dict[str, int],
 ) -> int:
+    from app.agents.predictive import PredictiveAgent, PredictiveRequest
+
     grievances = session.scalars(
         select(Grievance).where(Grievance.status.in_(_ACTIVE_STATUSES))
     ).all()
     updated_count = 0
     for grievance in grievances:
-        metrics = calculate_sla_metrics(
+        prediction = PredictiveAgent().predict(
             session,
-            grievance,
-            current_time,
-            duration_samples=duration_samples,
-            officer_loads=officer_loads,
+            PredictiveRequest(
+                grievance_id=grievance.id,
+                reference_no=grievance.reference_no,
+                as_of=current_time,
+            ),
         )
-        if metrics["expected_days"] is None:
+        if prediction.risk_level == "Low":
             continue
-        risk_state = metrics["risk_state"]
-        if risk_state not in {"AT_RISK", "BREACHED"}:
-            continue
+        risk_state = (
+            "BREACHED"
+            if prediction.risk_state == "BREACHED"
+            else "AT_RISK"
+        )
 
         alert = session.scalar(
             select(SlaAlert).where(
@@ -192,26 +197,51 @@ def _record_sla_alerts(
                 SlaAlert.stage == grievance.status,
             )
         )
+        cooldown_active = bool(
+            alert is not None
+            and alert.cooldown_until is not None
+            and _aware(alert.cooldown_until) > current_time
+        )
+        same_condition = bool(
+            alert is not None
+            and alert.risk_level == prediction.risk_level
+            and alert.risk_state == risk_state
+        )
+        if alert is not None and same_condition and cooldown_active:
+            continue
         if alert is None:
             alert = SlaAlert(
                 grievance_id=grievance.id,
                 stage=grievance.status,
                 risk_state=risk_state,
-                elapsed_days=metrics["elapsed_days"],
-                expected_days=metrics["expected_days"],
-                historical_sample_size=metrics["historical_sample_size"],
-                officer_load=metrics["officer_load"],
+                elapsed_days=prediction.elapsed_days or 0,
+                expected_days=prediction.expected_days or 0,
+                historical_sample_size=prediction.historical_sample_size,
+                officer_load=prediction.officer_load,
             )
             session.add(alert)
             updated_count += 1
-        else:
-            if alert.risk_state != "BREACHED":
-                alert.risk_state = risk_state
-            alert.elapsed_days = metrics["elapsed_days"]
-            alert.expected_days = metrics["expected_days"]
-            alert.historical_sample_size = metrics["historical_sample_size"]
-            alert.officer_load = metrics["officer_load"]
-            session.add(alert)
+        alert.risk_state = risk_state
+        alert.risk_level = prediction.risk_level
+        alert.breach_risk_score = prediction.breach_risk_score
+        alert.prediction_reasons = list(prediction.prediction_reasons)
+        alert.recommended_action = prediction.recommended_action
+        alert.configured_sla_days = prediction.configured_sla_duration
+        alert.remaining_days = prediction.remaining_sla_duration
+        alert.estimated_resolution_days = (
+            prediction.estimated_resolution_duration
+        )
+        alert.prediction_timestamp = prediction.prediction_timestamp
+        alert.alert_status = "ACTIVE"
+        alert.last_alert_at = current_time
+        alert.cooldown_until = current_time + timedelta(
+            seconds=config.SLA_ALERT_COOLDOWN_SECONDS
+        )
+        alert.elapsed_days = prediction.elapsed_days or 0
+        alert.expected_days = prediction.expected_days or 0
+        alert.historical_sample_size = prediction.historical_sample_size
+        alert.officer_load = prediction.officer_load
+        session.add(alert)
     return updated_count
 
 
@@ -259,15 +289,22 @@ def _record_recurrence(
     for (category_id, location_key), records in grouped.items():
         incident_ids: set[str] = set()
         live_case_count = 0
+        related_ids: list[str] = []
+        history_ids: list[str] = []
+        live_ids: list[str] = []
         for record in records:
             if isinstance(record, Grievance):
                 live_case_count += 1
+                live_ids.append(record.reference_no)
+                related_ids.append(record.reference_no)
                 incident_ids.add(
                     f"incident:{record.incident_id}"
                     if record.incident_id is not None
                     else f"grievance:{record.id}"
                 )
             else:
+                history_ids.append(record.grievance_id)
+                related_ids.append(record.grievance_id)
                 incident_ids.add(f"history:{record.grievance_id}")
         key = hashlib.sha256(
             f"{category_id}|{location_key}".encode("utf-8")
@@ -286,6 +323,38 @@ def _record_recurrence(
             )
         signal.case_count = len(records)
         signal.incident_count = len(incident_ids)
+        if len(incident_ids) == 1 and len(records) > 1:
+            recurrence_type = "DUPLICATE_CLUSTER"
+        elif history_ids and live_ids:
+            recurrence_type = "RECURRING_AFTER_RESOLUTION"
+        elif len(incident_ids) >= 3:
+            recurrence_type = "CHRONIC_PATTERN"
+        else:
+            recurrence_type = "UNKNOWN"
+        signal.recurrence_type = recurrence_type
+        signal.related_grievance_ids = list(dict.fromkeys(related_ids))
+        signal.recurrence_risk_level = (
+            "Critical"
+            if len(incident_ids) >= 5
+            else "High"
+            if len(incident_ids) >= 3
+            else "Medium"
+            if len(incident_ids) >= 2
+            else "Low"
+        )
+        signal.supporting_reasons = [
+            f"{len(records)} cases in the configured recurrence window.",
+            f"{len(incident_ids)} distinct incidents or historical records.",
+            (
+                "Multiple submissions belong to the same incident."
+                if recurrence_type == "DUPLICATE_CLUSTER"
+                else "A resolved historical case is followed by a live complaint."
+                if recurrence_type == "RECURRING_AFTER_RESOLUTION"
+                else "Multiple distinct incidents repeat the same category/location."
+                if recurrence_type == "CHRONIC_PATTERN"
+                else "The pattern is not yet sufficiently distinct."
+            ),
+        ]
         signal.period_start = period_start
         signal.period_end = period_end
         signal.updated_at = current_time
