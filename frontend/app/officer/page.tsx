@@ -6,6 +6,8 @@ import { FormEvent, useEffect, useState } from "react";
 import {
   api,
   CaseMemoryMatch,
+  DepartmentTask,
+  HotspotAnalysis,
   OfficerCase,
   OfficerCaseDetail,
   OfficerSession,
@@ -20,6 +22,10 @@ export default function OfficerPage() {
   const [cases, setCases] = useState<OfficerCase[]>([]);
   const [slaAlerts, setSlaAlerts] = useState<SlaAlert[]>([]);
   const [recurrenceSignals, setRecurrenceSignals] = useState<RecurrenceSignal[]>([]);
+  const [departmentTasks, setDepartmentTasks] = useState<DepartmentTask[]>([]);
+  const [hotspots, setHotspots] = useState<HotspotAnalysis[]>([]);
+  const [policyJson, setPolicyJson] = useState("");
+  const [evidenceFile, setEvidenceFile] = useState<File | null>(null);
   const [testClockEnabled, setTestClockEnabled] = useState(false);
   const [testClockValue, setTestClockValue] = useState("");
   const [selected, setSelected] = useState<OfficerCaseDetail | null>(null);
@@ -62,7 +68,9 @@ export default function OfficerPage() {
       setCases(nextCases);
       if (!selected && nextCases.length > 0) {
         const firstAccessible = nextCases.find(
-          (item) => role === "supervisor" || !item.sensitive,
+          (item) =>
+            ["supervisor", "senior_officer", "administrator"].includes(role) ||
+            (!item.sensitive && !item.identity_hiding),
         );
         if (firstAccessible) {
           await loadCase(firstAccessible.reference_no, token);
@@ -79,10 +87,11 @@ export default function OfficerPage() {
 
   async function refreshOperations(token: string) {
     try {
-      const [clock, sla, recurrence] = await Promise.all([
+      const [clock, sla, recurrence, hotspotsResult] = await Promise.all([
         api.slaClock(token),
         api.slaAlerts(token),
         api.recurrenceSignals(token),
+        api.hotspots(token),
       ]);
       setTestClockEnabled(clock.enabled);
       if (clock.frozen_at) {
@@ -90,6 +99,7 @@ export default function OfficerPage() {
       }
       setSlaAlerts(sla.alerts);
       setRecurrenceSignals(recurrence);
+      setHotspots(hotspotsResult);
     } catch (requestError) {
       setError(
         requestError instanceof Error
@@ -112,6 +122,10 @@ export default function OfficerPage() {
       setCategoryId(detail.category_id ?? "");
       setResolutionText(detail.resolution?.proposal_text ?? "");
       setCandidateReference(detail.duplicate?.matched_reference ?? "");
+      if (token) {
+        const taskResult = await api.departmentTasks(referenceNo, token);
+        setDepartmentTasks(taskResult.tasks);
+      }
       setMemoryMatches(null);
       setMemoryMessage("");
       setMemoryMode("");
@@ -237,7 +251,10 @@ export default function OfficerPage() {
   }
 
   async function setTestClock(enabled: boolean) {
-    if (!session || session.role !== "supervisor") return;
+    if (
+      !session ||
+      !["supervisor", "senior_officer", "administrator"].includes(session.role)
+    ) return;
     const frozenAt = enabled
       ? new Date(testClockValue).toISOString()
       : undefined;
@@ -313,6 +330,7 @@ export default function OfficerPage() {
             Signed in as {session.username} ({session.role})
           </p>
         </div>
+
         <button
           className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold"
           disabled={busy}
@@ -347,7 +365,7 @@ export default function OfficerPage() {
         <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between gap-2">
             <h2 className="font-bold">SLA alerts ({slaAlerts.length})</h2>
-            {session.role === "supervisor" && (
+            {["supervisor", "senior_officer", "administrator"].includes(session.role) && (
               <button
                 className="text-xs font-semibold text-emerald-800 underline"
                 disabled={busy}
@@ -463,13 +481,48 @@ export default function OfficerPage() {
         </section>
 
         <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-bold">Recurring hotspots ({hotspots.length})</h2>
+            {(session.role === "supervisor" || session.role === "senior_officer") && (
+              <button
+                className="text-xs font-semibold text-emerald-800 underline"
+                disabled={busy}
+                onClick={() =>
+                  void runOperationalAction(
+                    () => api.refreshHotspots(session.access_token),
+                    "Hotspot analysis refreshed.",
+                  )
+                }
+                type="button"
+              >
+                Refresh analysis
+              </button>
+            )}
+          </div>
+          <div className="mt-3 max-h-64 space-y-2 overflow-y-auto">
+            {hotspots.length === 0 ? (
+              <p className="text-sm text-slate-500">No recurring hotspot findings yet.</p>
+            ) : hotspots.map((hotspot) => (
+              <article className="rounded-xl bg-slate-50 p-3 text-sm" key={hotspot.id}>
+                <p className="font-semibold">{hotspot.category_id} · {hotspot.location}</p>
+                <p className="mt-1 text-xs text-slate-600">
+                  {hotspot.incident_count} incidents · confidence {Math.round(hotspot.confidence * 100)}%
+                </p>
+                <p className="mt-1 text-xs text-slate-600">{hotspot.recommendation}</p>
+                <p className="mt-1 text-xs text-amber-800">{hotspot.uncertainty}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
           <h2 className="font-bold">
             SLA test clock {testClockEnabled ? "(ACTIVE)" : "(OFF)"}
           </h2>
           <p className="mt-1 text-xs leading-5 text-slate-600">
             Supervisor-only simulation. Advancing this clock does not change real case dates.
           </p>
-          {session.role === "supervisor" && (
+          {["supervisor", "senior_officer", "administrator"].includes(session.role) && (
             <div className="mt-3 space-y-3">
               <label className="block text-xs font-semibold">
                 Simulated current time
@@ -544,7 +597,9 @@ export default function OfficerPage() {
                 </div>
                 <p className="mt-2 text-sm text-slate-700">{item.summary}</p>
                 <p className="mt-1 text-xs text-slate-500">
-                  {item.summary_label} · {item.sentiment} · {item.priority} · SLA{" "}
+                  {item.identity_hiding ? "Identity Protected" : item.summary_label}
+                  {" · "}
+                  {item.sentiment} · {item.priority} · SLA{" "}
                   {item.sla_days_left === null ? "unknown" : `${item.sla_days_left} days`}
                   {" · "}
                   <span className={item.sla_state === "BREACHED" ? "font-bold text-rose-700" : item.sla_state === "AT_RISK" ? "font-bold text-amber-700" : ""}>
@@ -573,6 +628,7 @@ export default function OfficerPage() {
                 <p className="text-xs font-semibold uppercase tracking-wide text-emerald-800">
                   {selected.status.replaceAll("_", " ")}
                   {selected.sensitive ? " · Sensitive" : ""}
+                  {selected.identity_hiding ? " · Identity Protected" : ""}
                 </p>
                 <h2 className="mt-1 break-all text-xl font-bold">
                   {selected.reference_no}
@@ -598,10 +654,157 @@ export default function OfficerPage() {
                 </p>
               </div>
 
+              <section className="rounded-2xl border border-slate-200 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-semibold">Linked department tasks</h3>
+                  {session.role !== "officer" && (
+                    <button
+                      className="text-xs font-semibold text-emerald-800 underline"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(
+                          () =>
+                            api.createDepartmentTask(
+                              selected.reference_no,
+                              session.access_token,
+                              {
+                                department_id: departmentId || "D001",
+                                title: "Coordinate required repair work",
+                                owner: assignee || "Duty Officer",
+                                due_at: new Date(Date.now() + 2 * 86400000).toISOString(),
+                                depends_on_task_id: null,
+                                priority: "NORMAL",
+                              },
+                            ),
+                          "Linked department task created.",
+                        )
+                      }
+                      type="button"
+                    >
+                      Add task
+                    </button>
+                  )}
+                </div>
+                {departmentTasks.length === 0 ? (
+                  <p className="mt-2 text-sm text-slate-500">No linked department tasks.</p>
+                ) : (
+                  <div className="mt-3 space-y-2">
+                    {departmentTasks.map((task) => (
+                      <article className="rounded-xl bg-slate-50 p-3 text-sm" key={task.id}>
+                        <p className="font-semibold">{task.title}</p>
+                        <p className="text-xs text-slate-600">
+                          {task.department_id} · {task.owner} · {task.status}
+                          {task.depends_on_task_id
+                            ? ` · waits for task ${task.depends_on_task_id}`
+                            : " · can start"}
+                        </p>
+                        {task.status === "READY" && (
+                          <button
+                            className="mt-2 text-xs font-semibold text-emerald-800 underline"
+                            disabled={busy}
+                            onClick={() =>
+                              void runAction(
+                                () =>
+                                  api.completeDepartmentTask(
+                                    selected.reference_no,
+                                    task.id,
+                                    session.access_token,
+                                  ),
+                                "Department task completed.",
+                              )
+                            }
+                            type="button"
+                          >
+                            Mark complete
+                          </button>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section className="rounded-2xl border border-slate-200 p-4">
+                <h3 className="font-semibold">Repair evidence</h3>
+                <input
+                  accept="image/*"
+                  className="mt-2 block w-full text-sm"
+                  onChange={(event) => setEvidenceFile(event.target.files?.[0] ?? null)}
+                  type="file"
+                />
+                <button
+                  className="mt-2 rounded-lg border border-emerald-800 px-3 py-2 text-sm font-semibold text-emerald-900 disabled:opacity-50"
+                  disabled={busy || !evidenceFile}
+                  onClick={() => {
+                    if (!evidenceFile) return;
+                    void runAction(
+                      async () => {
+                        const base64 = await new Promise<string>((resolve, reject) => {
+                          const reader = new FileReader();
+                          reader.onload = () => resolve(String(reader.result));
+                          reader.onerror = () => reject(reader.error);
+                          reader.readAsDataURL(evidenceFile);
+                        });
+                        await api.uploadEvidence(
+                          selected.reference_no,
+                          session.access_token,
+                          {
+                            evidence_type: "OFFICER_AFTER",
+                            file_name: evidenceFile.name,
+                            mime_type: evidenceFile.type,
+                            payload: base64,
+                            gps_lat: null,
+                            gps_lon: null,
+                            captured_at: new Date().toISOString(),
+                          },
+                        );
+                      },
+                      "Evidence uploaded and awaiting comparison.",
+                    );
+                  }}
+                  type="button"
+                >
+                  Upload after-photo
+                </button>
+              </section>
+
+              {(session.role === "supervisor" ||
+                session.role === "senior_officer" ||
+                session.role === "administrator") && (
+                <section className="rounded-2xl border border-slate-200 p-4">
+                  <h3 className="font-semibold">Live policy update (V2/V3/V4)</h3>
+                  <textarea
+                    aria-label="Policy JSON"
+                    className="mt-2 min-h-32 w-full rounded-lg border border-slate-300 p-3 font-mono text-xs"
+                    onChange={(event) => setPolicyJson(event.target.value)}
+                    placeholder='{"version":"V2","department_assignments":{},"required_fields":["description","location"],"order":"V2"}'
+                    value={policyJson}
+                  />
+                  <button
+                    className="mt-2 rounded-lg bg-emerald-800 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                    disabled={busy || !policyJson.trim()}
+                    onClick={() => {
+                      try {
+                        const payload = JSON.parse(policyJson) as Record<string, unknown>;
+                        void runOperationalAction(
+                          () => api.activatePolicy(payload, session.access_token),
+                          "Policy activation processed.",
+                        );
+                      } catch {
+                        setError("Policy JSON is invalid.");
+                      }
+                    }}
+                    type="button"
+                  >
+                    Validate and activate
+                  </button>
+                </section>
+              )}
+
               {selected.status === "SUBMITTED" && (
                 <button
                   className="rounded-lg bg-emerald-800 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
-                  disabled={busy || (selected.sensitive && session.role !== "supervisor")}
+                  disabled={busy || (selected.sensitive && !["supervisor", "senior_officer", "administrator"].includes(session.role))}
                   onClick={() =>
                     void runAction(
                       () => api.claimCase(selected.reference_no, session.access_token),
@@ -616,7 +819,7 @@ export default function OfficerPage() {
               {selected.status === "ASSIGNED" && (
                 <button
                   className="rounded-lg bg-emerald-800 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
-                  disabled={busy || (selected.sensitive && session.role !== "supervisor")}
+                  disabled={busy || (selected.sensitive && !["supervisor", "senior_officer", "administrator"].includes(session.role))}
                   onClick={() =>
                     void runAction(
                       () =>
@@ -776,19 +979,25 @@ export default function OfficerPage() {
                 )}
                 {memoryMessage.includes("excluded") && (
                   <p className="mt-2 text-xs font-semibold text-amber-800">
-                    Sensitive complaint — historical case memory is restricted.
+                    Protected complaint — historical case memory is restricted.
                   </p>
                 )}
               </section>
 
               <section>
                 <h3 className="font-semibold">Original complaint</h3>
-                <p className="mt-2 whitespace-pre-wrap rounded-xl bg-slate-50 p-4 text-sm leading-6">
-                  {selected.original_text}
-                </p>
+                {selected.original_text === null ? (
+                  <p className="mt-2 rounded-xl bg-amber-50 p-4 text-sm leading-6 text-amber-900">
+                    Identity protected. Complaint details are restricted to authorized roles.
+                  </p>
+                ) : (
+                  <p className="mt-2 whitespace-pre-wrap rounded-xl bg-slate-50 p-4 text-sm leading-6">
+                    {selected.original_text}
+                  </p>
+                )}
               </section>
 
-              {session.role === "supervisor" && selected.status !== "CLOSED" && (
+              {["supervisor", "senior_officer", "administrator"].includes(session.role) && selected.status !== "CLOSED" && (
                 <section className="grid gap-4 rounded-2xl border border-slate-200 p-4 sm:grid-cols-2">
                   <label className="text-sm font-semibold">
                     Change category (re-runs policy)
@@ -884,7 +1093,7 @@ export default function OfficerPage() {
                       busy ||
                       !resolutionText.trim() ||
                       !["ASSIGNED", "IN_PROGRESS", "REOPENED"].includes(selected.status) ||
-                      (selected.sensitive && session.role !== "supervisor")
+                      (selected.sensitive && !["supervisor", "senior_officer", "administrator"].includes(session.role))
                     }
                     onClick={() =>
                       void runAction(
@@ -937,7 +1146,7 @@ export default function OfficerPage() {
                         {event.attempts} attempt(s)
                         {event.last_error ? ` · ${event.last_error}` : ""}
                       </span>
-                      {event.status === "FAILED" && session.role === "supervisor" && (
+                      {event.status === "FAILED" && ["supervisor", "senior_officer", "administrator"].includes(session.role) && (
                         <button
                           className="font-semibold text-emerald-800 underline"
                           disabled={busy}

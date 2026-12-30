@@ -62,28 +62,34 @@ _SYNTHETIC_CATEGORY = "SYNTH-DRAINAGE"
 class _SyntheticPipelineLLM:
     model_name = "synthetic-test-fixture"
 
-    def generate_json(self, prompt, response_model):
+    def generate_json(self, prompt, response_model, *, system_prompt=None):
         if response_model is not IntakeExtraction:
             raise AssertionError("Unexpected synthetic intake response type.")
         if _ROUTINE_TEXT in prompt:
             problem = ExtractedProblem(
                 category_id="C003",
+                category_evidence="Water Supply",
                 description="Water supply pipeline leak.",
+                description_evidence="water has not reached the village taps",
                 location="Ambegaon",
-                evidence="Water Supply pipeline in Ambegaon",
+                evidence=_ROUTINE_TEXT,
             )
         elif _SENSITIVE_TEXT in prompt:
             problem = ExtractedProblem(
                 category_id="C018",
+                category_evidence="child next door",
                 description="A child may need a welfare check.",
-                evidence="A child next door is left alone overnight",
+                description_evidence="A child next door is left alone overnight",
+                evidence=_SENSITIVE_TEXT,
             )
         elif _DUPLICATE_TEXT in prompt:
             problem = ExtractedProblem(
                 category_id=_SYNTHETIC_CATEGORY,
+                category_evidence="Storm Drainage",
                 description="Blocked storm drain is overflowing.",
+                description_evidence="blocked storm drain",
                 location="Ambegaon",
-                evidence="blocked storm drain in Ambegaon",
+                evidence=_DUPLICATE_TEXT,
             )
         else:
             raise AssertionError("Synthetic complaint was not recognized.")

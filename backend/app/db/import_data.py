@@ -7,7 +7,6 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
 from app.db.models import Base, Category, Department, History
@@ -119,11 +118,10 @@ def import_all(session: Session, folder: Path) -> dict:
             status=h["status"], sensitive=to_bool(h["sensitive"], where),
             identity_hiding=to_bool(h["identity_hiding"], where), data=h))
 
-    # Everything validated: now replace the reference data in one transaction.
-    for model in (History, Category, Department):
-        session.execute(delete(model))
+    # Merge is non-destructive: preserve existing rows not present in these CSVs.
     for group in (new_departments, new_categories, new_history):
-        session.add_all(group)
+        for record in group:
+            session.merge(record)
         session.flush()
     session.commit()
     return {"departments": len(new_departments), "categories": len(new_categories),

@@ -1,11 +1,11 @@
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_ai_audit
 from app.core.grievance_service import close_grievance
-from app.db.models import Base, Grievance, install_audit_append_only
+from app.db.models import AuditLog, Base, Grievance, install_audit_append_only
 
 
 @pytest.fixture
@@ -30,29 +30,37 @@ def make_grievance(session, *, sensitive):
     return grievance
 
 
-def test_audit_entry_is_masked_and_uses_utc_timestamp(db):
+def test_ai_audit_stores_only_stable_policy_codes_and_uses_utc_timestamp(db):
     entry = write_ai_audit(
         db,
         "POLICY_EVALUATED",
         0.91,
-        "Sensitive information detected.",
-        complaint_text="Call 9876543210 or help@example.org; Aadhaar 123456789012.",
+        ["SENSITIVE_MATTER", "CONFIDENCE_BELOW_THRESHOLD"],
     )
 
     assert entry.actor == "AI_SYSTEM"
     assert entry.model == "rules"
     assert entry.confidence == 0.91
     assert entry.timestamp.utcoffset().total_seconds() == 0
-    assert "9876543210" not in entry.reasoning
-    assert "help@example.org" not in entry.reasoning
-    assert "123456789012" not in entry.reasoning
-    assert "[REDACTED_PHONE]" in entry.reasoning
-    assert "[REDACTED_EMAIL]" in entry.reasoning
-    assert "[REDACTED_AADHAAR]" in entry.reasoning
+    assert entry.reasoning == (
+        "POLICY_RULES:SENSITIVE_MATTER,CONFIDENCE_BELOW_THRESHOLD"
+    )
+
+
+def test_ai_audit_rejects_free_form_reasoning(db):
+    with pytest.raises(ValueError, match="stable policy rule codes"):
+        write_ai_audit(
+            db,
+            "POLICY_EVALUATED",
+            0.91,
+            ["My name is Priya Sharma at 42 Cedar Road"],
+        )
+
+    assert db.scalar(select(AuditLog)) is None
 
 
 def test_sqlite_audit_entries_cannot_be_updated_or_deleted(db):
-    entry = write_ai_audit(db, "POLICY_EVALUATED", 0.9, "Rules matched.")
+    entry = write_ai_audit(db, "POLICY_EVALUATED", 0.9, ["SAFETY_SIGNAL"])
     db.commit()
 
     with pytest.raises(DBAPIError, match="append-only"):
@@ -66,7 +74,7 @@ def test_sqlite_audit_entries_cannot_be_updated_or_deleted(db):
 
 
 def test_sqlite_audit_entries_cannot_be_replaced(db):
-    entry = write_ai_audit(db, "POLICY_EVALUATED", 0.9, "Rules matched.")
+    entry = write_ai_audit(db, "POLICY_EVALUATED", 0.9, ["SAFETY_SIGNAL"])
     db.commit()
 
     with pytest.raises(DBAPIError, match="append-only"):

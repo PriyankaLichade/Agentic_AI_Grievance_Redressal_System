@@ -62,6 +62,16 @@ def seed_demo_users(session: Session) -> None:
             "DEMO_SUPERVISOR_PASSWORD",
             "supervisor",
         ),
+        (
+            "DEMO_ADMIN_USERNAME",
+            "DEMO_ADMIN_PASSWORD",
+            "administrator",
+        ),
+        (
+            "DEMO_SENIOR_OFFICER_USERNAME",
+            "DEMO_SENIOR_OFFICER_PASSWORD",
+            "senior_officer",
+        ),
     )
     seen_usernames: set[str] = set()
     for username_key, password_key, role in configured:

@@ -101,9 +101,14 @@ def assign_after_confirmation(
     if category is None or not policy_result.get("department_id"):
         return None
 
-    now = datetime.now(timezone.utc)
     sla_days = policy_result.get("sla_days")
-    due_at = now + timedelta(days=sla_days) if isinstance(sla_days, int) else None
+    created_at = grievance.created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    due_at = (
+        created_at + timedelta(days=sla_days)
+        if isinstance(sla_days, int) else None
+    )
     priority = (
         "CRITICAL"
         if policy_result.get("urgent_alert")

@@ -185,7 +185,10 @@ class TicketAccess(Base):
 class OfficerUser(Base):
     __tablename__ = "officer_users"
     __table_args__ = (
-        CheckConstraint("role IN ('officer', 'supervisor')", name="valid_officer_role"),
+        CheckConstraint(
+            "role IN ('officer', 'supervisor', 'senior_officer', 'administrator')",
+            name="valid_officer_role",
+        ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String, unique=True, index=True)
@@ -334,6 +337,180 @@ class RecurrenceSignal(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now, onupdate=now
     )
+
+
+class PolicyVersion(Base):
+    __tablename__ = "policy_versions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    version: Mapped[str] = mapped_column(String, unique=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    activated_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class PolicyAuditLog(Base):
+    __tablename__ = "policy_audit_logs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    version: Mapped[str] = mapped_column(String)
+    actor: Mapped[str] = mapped_column(String)
+    action: Mapped[str] = mapped_column(String)
+    payload: Mapped[dict] = mapped_column(JSON)
+    result: Mapped[str] = mapped_column(String)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class CasePolicySnapshot(Base):
+    __tablename__ = "case_policy_snapshots"
+    grievance_id: Mapped[int] = mapped_column(
+        ForeignKey("grievances.id"), primary_key=True
+    )
+    policy_version: Mapped[str] = mapped_column(String)
+    policy_payload: Mapped[dict] = mapped_column(JSON)
+    required_fields: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class SecurityEvent(Base):
+    __tablename__ = "security_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    actor: Mapped[str] = mapped_column(String, default="CITIZEN")
+    reference_no: Mapped[str | None] = mapped_column(String, nullable=True)
+    event_type: Mapped[str] = mapped_column(String)
+    reason: Mapped[str] = mapped_column(Text)
+    blocked: Mapped[bool] = mapped_column(Boolean, default=True)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class DepartmentTask(Base):
+    __tablename__ = "department_tasks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(ForeignKey("grievances.id"), index=True)
+    department_id: Mapped[str] = mapped_column(ForeignKey("departments.department_id"))
+    title: Mapped[str] = mapped_column(String)
+    owner: Mapped[str] = mapped_column(String)
+    status: Mapped[str] = mapped_column(String, default="WAITING")
+    priority: Mapped[str] = mapped_column(String, default="NORMAL")
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    depends_on_task_id: Mapped[int | None] = mapped_column(
+        ForeignKey("department_tasks.id"), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, onupdate=now
+    )
+
+
+class DepartmentTransfer(Base):
+    __tablename__ = "department_transfers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("department_tasks.id"), index=True)
+    from_department_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    to_department_id: Mapped[str] = mapped_column(String)
+    transferred_by: Mapped[str] = mapped_column(String)
+    reason: Mapped[str] = mapped_column(Text)
+    progress_delta: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class RepairEvidence(Base):
+    __tablename__ = "repair_evidence"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(ForeignKey("grievances.id"), index=True)
+    submitted_by: Mapped[str] = mapped_column(String)
+    evidence_type: Mapped[str] = mapped_column(String)
+    file_name: Mapped[str] = mapped_column(String)
+    mime_type: Mapped[str] = mapped_column(String)
+    sha256: Mapped[str] = mapped_column(String)
+    perceptual_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    gps_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gps_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    storage_ref: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class EvidenceComparison(Base):
+    __tablename__ = "evidence_comparisons"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(ForeignKey("grievances.id"), index=True)
+    original_evidence_id: Mapped[int] = mapped_column(ForeignKey("repair_evidence.id"))
+    submitted_evidence_id: Mapped[int] = mapped_column(ForeignKey("repair_evidence.id"))
+    assessment: Mapped[str] = mapped_column(String)
+    confidence: Mapped[float] = mapped_column(Float)
+    matched_signals: Mapped[list] = mapped_column(JSON, default=list)
+    suspicious_signals: Mapped[list] = mapped_column(JSON, default=list)
+    uncertain_signals: Mapped[list] = mapped_column(JSON, default=list)
+    explanation: Mapped[str] = mapped_column(Text)
+    reviewed_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class PendingSubmission(Base):
+    __tablename__ = "pending_submissions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String, unique=True, index=True)
+    citizen_id: Mapped[str] = mapped_column(String)
+    payload: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String, default="PENDING")
+    grievance_id: Mapped[int | None] = mapped_column(
+        ForeignKey("grievances.id"), nullable=True
+    )
+    reference_no: Mapped[str | None] = mapped_column(String, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, onupdate=now
+    )
+
+
+class HotspotAnalysis(Base):
+    __tablename__ = "hotspot_analyses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    category_id: Mapped[str] = mapped_column(String)
+    location_label: Mapped[str] = mapped_column(String)
+    incident_count: Mapped[int] = mapped_column(Integer)
+    supporting_case_ids: Mapped[list] = mapped_column(JSON, default=list)
+    possible_root_causes: Mapped[list] = mapped_column(JSON, default=list)
+    confidence: Mapped[float] = mapped_column(Float)
+    uncertainty: Mapped[str] = mapped_column(Text)
+    recommendation: Mapped[str] = mapped_column(Text)
+    period_start: Mapped[date] = mapped_column(Date)
+    period_end: Mapped[date] = mapped_column(Date)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class EscalationEvent(Base):
+    __tablename__ = "escalation_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(ForeignKey("grievances.id"), index=True)
+    trigger_type: Mapped[str] = mapped_column(String)
+    trigger_key: Mapped[str] = mapped_column(String, unique=True)
+    from_authority: Mapped[str] = mapped_column(String)
+    to_authority: Mapped[str] = mapped_column(String)
+    reason: Mapped[str] = mapped_column(Text)
+    deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    original_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String, default="OPEN")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class CaseTimelineEvent(Base):
+    __tablename__ = "case_timeline_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grievance_id: Mapped[int] = mapped_column(ForeignKey("grievances.id"), index=True)
+    event_type: Mapped[str] = mapped_column(String)
+    actor: Mapped[str] = mapped_column(String)
+    summary: Mapped[str] = mapped_column(Text)
+    event_metadata: Mapped[dict] = mapped_column("metadata", JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class AuditLog(Base):

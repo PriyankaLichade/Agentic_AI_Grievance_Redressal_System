@@ -4,8 +4,323 @@
 		{
 			"label": "Run Grievance API",
 			"type": "shell",
-			"command": "Set-Location backend; python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"uvicorn",
+				"app.main:app",
+				"--app-dir",
+				"backend",
+				"--reload",
+				"--host",
+				"127.0.0.1",
+				"--port",
+				"8001"
+			],
 			"isBackground": true,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Import Demo Data",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"app.db.import_data",
+				"${workspaceFolder}\\data"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}\\backend"
+			},
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Install Backend Dependencies",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"pip",
+				"install",
+				"-r",
+				"${workspaceFolder}\\backend\\requirements.txt"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Install Frontend Dependencies",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"--prefix",
+				"frontend",
+				"install"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Run Grievance Frontend",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"--prefix",
+				"frontend",
+				"run",
+				"dev"
+			],
+			"isBackground": true,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Create Python 313 Environment",
+			"type": "shell",
+			"command": "C:\\Users\\Suhan\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+			"args": [
+				"-m",
+				"venv",
+				"backend\\.venv313"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Install Backend Dependencies 313",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"pip",
+				"install",
+				"-r",
+				"backend\\requirements.txt"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Install Frontend Dependencies with Lockfile",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"--prefix",
+				"frontend",
+				"ci"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Check Backend Dependencies 313",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"pip",
+				"check"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Verify Backend Python Environment",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-c",
+				"import sys, fastapi, sqlalchemy, langgraph, sentence_transformers, langfuse, uvicorn; print(sys.version); print('Core imports OK')"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Verify Backend Python Imports",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-c",
+				"import sys,fastapi,sqlalchemy,langgraph,sentence_transformers,langfuse,uvicorn;print(sys.version)"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Complete Backend Dependencies 313",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"pip",
+				"install",
+				"-r",
+				"backend\\requirements.txt"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Build Frontend",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"--prefix",
+				"frontend",
+				"run",
+				"build"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Verify Backend Imports After Install",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-c",
+				"import sys,fastapi,sqlalchemy,langgraph,sentence_transformers,langfuse,uvicorn; print(sys.version); print('Core imports OK')"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Verify Backend Imports",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-c",
+				"import sys,fastapi,sqlalchemy,langgraph,sentence_transformers,langfuse,uvicorn;print(sys.version)"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Install Backend Dependencies 313 Final",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"pip",
+				"install",
+				"--prefer-binary",
+				"-r",
+				"backend\\requirements.txt"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Compile Backend Extensions",
+			"type": "shell",
+			"command": "C:\\Users\\Suhan\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+			"args": [
+				"-m",
+				"compileall",
+				"-q",
+				"backend\\app"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Compile Full Backend",
+			"type": "shell",
+			"command": "C:\\Users\\Suhan\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+			"args": [
+				"-m",
+				"compileall",
+				"-q",
+				"backend\\app",
+				"backend\\tests"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Build Updated Frontend",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"--prefix",
+				"frontend",
+				"run",
+				"build"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Build Updated Frontend Fixed",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"--prefix",
+				"frontend",
+				"run",
+				"build"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Check Backend Environment",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"pip",
+				"check"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Verify Core Backend Imports",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-c",
+				"import sys,fastapi,sqlalchemy,langgraph,sentence_transformers,langfuse,uvicorn,cv2,PIL,imagehash;print(sys.version)"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Finish Backend Requirements Install",
+			"type": "shell",
+			"command": "backend\\.venv313\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"pip",
+				"install",
+				"--prefer-binary",
+				"-r",
+				"backend\\requirements.txt"
+			],
+			"isBackground": false,
 			"problemMatcher": [],
 			"group": "build"
 		}

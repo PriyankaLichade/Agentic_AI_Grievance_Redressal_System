@@ -9,3 +9,6 @@ langgraph
 sentence-transformers>=3.0
 langfuse==5.3.0
 pytest
+opencv-python-headless
+Pillow
+imagehash

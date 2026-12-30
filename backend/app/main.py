@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core import config
@@ -50,6 +50,24 @@ from app.core.status_transitions import (
     InvalidStatusTransition,
     transition_grievance,
 )
+from app.core.extensions import (
+    active_policy,
+    activate_policy,
+    record_security_event,
+    required_fields_for_complaint,
+)
+from app.core.coordination import (
+    create_department_task,
+    refresh_task_readiness,
+    transfer_department_task,
+)
+from app.core.evidence import compare_evidence, store_evidence
+from app.core.predictive import analyze_hotspots
+from app.core.escalation import (
+    escalate_missed_sla,
+    process_breached_alert_escalations,
+    reopen_for_dispute,
+)
 from app.core.tracing import (
     configured_model_labels,
     emit_grievance_trace,
@@ -63,18 +81,28 @@ from app.core.sla import (
 )
 from app.db.models import (
     AuditLog,
-    Base,
     CaseAssignment,
+    CasePolicySnapshot,
     Category,
     Department,
     DuplicateAssessment,
+    DepartmentTask,
+    DepartmentTransfer,
+    EscalationEvent,
+    EvidenceComparison,
+    HotspotAnalysis,
     Grievance,
     IntakeDraft,
     IntakeTraceState,
     OfficerUser,
     OutboxEvent,
+    PendingSubmission,
+    PolicyAuditLog,
+    PolicyVersion,
+    RepairEvidence,
     RecurrenceSignal,
     ResolutionProposal,
+    SecurityEvent,
     SlaAlert,
     SlaTestClock,
     TicketAccess,
@@ -82,13 +110,14 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal, engine
 from app.db.reindex_memory import ensure_history_index_current
+from app.db.migrations import migrate_database
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     database_engine = getattr(application.state, "database_engine", engine)
     install_audit_append_only(database_engine)
-    Base.metadata.create_all(database_engine)
+    migrate_database(database_engine)
     with Session(database_engine) as session:
         seed_demo_users(session)
     monitor_task = None
@@ -139,7 +168,10 @@ async def _sla_monitor_loop(database_engine):
 
 def _monitor_with_engine(database_engine) -> dict[str, int]:
     with Session(database_engine) as session:
-        return run_sla_monitor(session)
+        result = run_sla_monitor(session)
+        escalated = process_breached_alert_escalations(session, effective_now(session))
+        result["sla_escalations"] = escalated
+        return result
 
 
 class PolicyEvaluationRequest(BaseModel):
@@ -213,6 +245,54 @@ class SlaTestClockRequest(BaseModel):
     frozen_at: datetime | None = None
 
 
+class PolicyActivateRequest(BaseModel):
+    payload: dict
+
+
+class DepartmentTaskRequest(BaseModel):
+    department_id: str = Field(min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=300)
+    owner: str = Field(min_length=1, max_length=160)
+    due_at: datetime
+    depends_on_task_id: int | None = None
+    priority: str = "NORMAL"
+
+
+class DepartmentTaskTransferRequest(BaseModel):
+    to_department_id: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=500)
+    progress_made: bool = False
+
+
+class EvidenceUploadRequest(BaseModel):
+    evidence_type: str = Field(min_length=1, max_length=40)
+    file_name: str = Field(min_length=1, max_length=255)
+    mime_type: str = Field(min_length=1, max_length=100)
+    payload: str = Field(min_length=1, max_length=20_000_000)
+    gps_lat: float | None = None
+    gps_lon: float | None = None
+    captured_at: datetime | None = None
+
+
+class EvidenceCompareRequest(BaseModel):
+    original_evidence_id: int
+    submitted_evidence_id: int
+
+
+class PendingSubmissionOwnerRequest(BaseModel):
+    owner_token: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class PendingSubmissionRequest(PendingSubmissionOwnerRequest):
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    citizen_id: str = Field(min_length=1, max_length=200)
+    payload: dict
+
+
+class PendingSubmissionRetryRequest(PendingSubmissionOwnerRequest):
+    pass
+
+
 def _database_engine():
     return getattr(app.state, "database_engine", engine)
 
@@ -250,6 +330,27 @@ def require_roles(*roles: str):
             raise HTTPException(status_code=403, detail="This action is not permitted.")
         return user
     return check_role
+
+
+_IDENTITY_ACCESS_ROLES = frozenset({"supervisor", "senior_officer", "administrator"})
+
+
+def _identity_hidden_from_user(grievance: Grievance, user: OfficerUser) -> bool:
+    return (
+        grievance.identity_hiding is not False
+        and user.role not in _IDENTITY_ACCESS_ROLES
+    )
+
+
+def _ensure_sensitive_case_access(
+    grievance: Grievance,
+    user: OfficerUser,
+) -> None:
+    if grievance.sensitive and user.role not in _IDENTITY_ACCESS_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail="Sensitive cases require supervisor handling.",
+        )
 
 
 def _agent() -> IntakeAgent:
@@ -291,6 +392,40 @@ def _draft_by_token(
     ):
         raise HTTPException(status_code=404, detail="Draft not found.")
     return draft, token
+
+
+_PENDING_OWNER_HASH_FIELD = "__owner_token_sha256"
+
+
+def _pending_submission_by_owner(
+    db: Session,
+    idempotency_key: str,
+    owner_token: str,
+    *,
+    citizen_id: str | None = None,
+    pending: PendingSubmission | None = None,
+) -> PendingSubmission:
+    if pending is None:
+        pending = db.scalar(
+            select(PendingSubmission).where(
+                PendingSubmission.idempotency_key == idempotency_key
+            )
+        )
+    payload = pending.payload if pending is not None else None
+    stored_hash = (
+        payload.get(_PENDING_OWNER_HASH_FIELD)
+        if isinstance(payload, dict)
+        else None
+    )
+    token_hash = hashlib.sha256(owner_token.encode("utf-8")).hexdigest()
+    if (
+        pending is None
+        or not isinstance(stored_hash, str)
+        or not hmac.compare_digest(stored_hash, token_hash)
+        or (citizen_id is not None and pending.citizen_id != citizen_id)
+    ):
+        raise HTTPException(status_code=404, detail="Pending submission not found.")
+    return pending
 
 
 def _ticket_token(draft_token: str, draft_id: str) -> str:
@@ -387,19 +522,98 @@ def _trace_language_code(value: str | None) -> str:
     return "unknown"
 
 
-def _run_intake(db: Session, draft: IntakeDraft) -> None:
+def _run_intake(
+    db: Session,
+    draft: IntakeDraft,
+    *,
+    result: dict | None = None,
+    submission_id: str | None = None,
+    elapsed_before_ms: int = 0,
+) -> None:
     started_at = time.perf_counter()
-    result = _agent().process(
-        draft.current_text,
-        _category_candidates(db),
-        conversation=draft.conversation,
-        preferred_language=draft.preferred_language or None,
-        questions_asked=draft.questions_asked,
-    )
+    if result is None:
+        latest_user_text = next(
+            (
+                message["content"]
+                for message in reversed(draft.conversation)
+                if message.get("role") == "user"
+            ),
+            draft.current_text,
+        )
+        record_security_event(
+            db,
+            text=latest_user_text,
+            reference_no=None,
+            actor="CITIZEN",
+        )
+        result = _agent().process(
+            draft.current_text,
+            _category_candidates(db),
+            conversation=draft.conversation,
+            preferred_language=draft.preferred_language or None,
+            questions_asked=draft.questions_asked,
+        )
     _apply_intake_result(draft, result)
-    elapsed_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+    required_fields = required_fields_for_complaint(db)
+    values = {
+        "description": draft.description,
+        "location": (
+            (draft.location or {}).get("value")
+            if isinstance(draft.location, dict) else None
+        ),
+        "urgency": draft.urgency,
+        "photos": None,
+    }
+    previous_policy_missing = {
+        item.removeprefix("policy_required:")
+        for item in draft.missing_details
+        if item.startswith("policy_required:")
+    }
+    missing_policy_fields = [
+        field for field in required_fields
+        if not values.get(field)
+    ]
+    draft.missing_details = [
+        item for item in draft.missing_details
+        if not item.startswith("policy_required:")
+    ] + [f"policy_required:{field}" for field in missing_policy_fields]
+    new_missing_fields = [
+        field for field in missing_policy_fields
+        if field not in previous_policy_missing
+    ]
+    if new_missing_fields:
+        labels = {
+            "description": "a description of the issue",
+            "location": "the affected location",
+            "urgency": "the urgency of the issue",
+            "photos": "a photo of the issue",
+        }
+        previous_question = draft.question
+        if (
+            previous_question
+            and draft.conversation
+            and draft.conversation[-1] == {
+                "role": "assistant",
+                "content": previous_question,
+            }
+        ):
+            draft.conversation.pop()
+        draft.question = (
+            "Please provide the newly required information: "
+            + ", ".join(labels[field] for field in new_missing_fields)
+            + "."
+        )
+        if draft.question not in draft.questions_asked and len(draft.questions_asked) < 3:
+            draft.questions_asked.append(draft.question)
+            draft.conversation.append({"role": "assistant", "content": draft.question})
+    elapsed_ms = max(
+        0,
+        elapsed_before_ms + round((time.perf_counter() - started_at) * 1000),
+    )
     trace_state = db.get(IntakeTraceState, draft.id)
     metadata = dict(trace_state.safe_metadata) if trace_state else {}
+    if submission_id:
+        metadata["submission_group_id"] = submission_id
     metadata.update({
         "status": "LLM_FAILED" if draft.llm_failed else "COMPLETED",
         "language": _trace_language_code(draft.language),
@@ -438,6 +652,12 @@ def _policy_trace_reason_code(result: dict) -> str:
 
 
 def _draft_payload(draft: IntakeDraft) -> dict:
+    selected_issue = (
+        draft.candidate_issues[draft.selected_issue_index]
+        if draft.selected_issue_index is not None
+        and 0 <= draft.selected_issue_index < len(draft.candidate_issues)
+        else {}
+    )
     return {
         "draft_id": draft.id,
         "status": draft.status,
@@ -452,7 +672,14 @@ def _draft_payload(draft: IntakeDraft) -> dict:
         "missing_details": draft.missing_details,
         "candidate_issues": draft.candidate_issues,
         "selected_issue_index": draft.selected_issue_index,
+        "evidence": selected_issue.get("evidence"),
         "confidence": draft.confidence,
+        "human_review_required": (
+            draft.category_id is None
+            or draft.confidence is None
+            or draft.confidence < config.CONFIDENCE_THRESHOLD
+            or draft.llm_failed
+        ),
         "safety_flags": draft.safety_flags,
         "emergency_number": 112 if has_immediate_danger(draft.safety_flags) else None,
         "llm_failed": draft.llm_failed,
@@ -516,8 +743,7 @@ def evaluate_policy_dry_run(
         db,
         "POLICY_EVALUATED",
         confidence,
-        result["reason"],
-        complaint_text=request.complaint_text,
+        result["matched_rules"],
     )
     db.commit()
     return result
@@ -525,22 +751,60 @@ def evaluate_policy_dry_run(
 
 @app.post("/intake/drafts")
 def start_intake_draft(request: DraftStartRequest, db: Session = Depends(get_db)):
-    access_token = secrets.token_urlsafe(32)
-    draft = IntakeDraft(
-        id=secrets.token_urlsafe(18),
-        access_token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
-        original_text=request.text,
-        current_text=request.text,
-        preferred_language=request.language or "",
-        conversation=[],
-        questions_asked=[],
-        safety_flags=[],
+    submission_id = secrets.token_urlsafe(18)
+    record_security_event(
+        db,
+        text=request.text,
+        reference_no=None,
+        actor="CITIZEN",
     )
-    db.add(draft)
-    db.flush()
-    _run_intake(db, draft)
+    intake_started_at = time.perf_counter()
+    result = _agent().process(
+        request.text,
+        _category_candidates(db),
+        preferred_language=request.language or None,
+    )
+    intake_elapsed_ms = max(
+        0, round((time.perf_counter() - intake_started_at) * 1000)
+    )
+    problem_results = result.get("problem_drafts") or [result]
+    created_drafts = []
+    for problem_result in problem_results:
+        access_token = secrets.token_urlsafe(32)
+        issue_text = (
+            request.text
+            if len(problem_results) == 1
+            else problem_result.get("issue_text") or request.text
+        )
+        draft = IntakeDraft(
+            id=secrets.token_urlsafe(18),
+            access_token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
+            original_text=request.text,
+            current_text=issue_text,
+            preferred_language=request.language or "",
+            conversation=[],
+            questions_asked=[],
+            safety_flags=[],
+        )
+        db.add(draft)
+        db.flush()
+        _run_intake(
+            db,
+            draft,
+            result=problem_result,
+            submission_id=submission_id,
+            elapsed_before_ms=intake_elapsed_ms,
+        )
+        created_drafts.append({
+            "access_token": access_token,
+            "draft": _draft_payload(draft),
+        })
     db.commit()
-    return {"access_token": access_token, "draft": _draft_payload(draft)}
+    return {
+        **created_drafts[0],
+        "submission_id": submission_id,
+        "drafts": created_drafts,
+    }
 
 
 @app.post("/intake/drafts/{draft_id}/reply")
@@ -585,6 +849,7 @@ def confirm_intake_draft(
     db: Session = Depends(get_db),
 ):
     draft, draft_token = _draft_by_token(db, draft_id, authorization)
+    db.refresh(draft, with_for_update=True)
     if draft.status == "CONFIRMED" and draft.ticket_id is not None:
         grievance = db.get(Grievance, draft.ticket_id)
         if grievance is None:
@@ -598,6 +863,19 @@ def confirm_intake_draft(
         }
     if draft.status != "DRAFT":
         raise HTTPException(status_code=409, detail="Draft cannot be confirmed.")
+    policy = active_policy(db)
+    missing_policy_fields = [
+        item.removeprefix("policy_required:")
+        for item in draft.missing_details
+        if item.startswith("policy_required:")
+    ]
+    if policy is not None and missing_policy_fields:
+        raise HTTPException(
+            status_code=409,
+            detail="Provide the newly required complaint information before confirmation.",
+        )
+    draft.status = "CONFIRMING"
+    db.flush()
 
     category = db.get(Category, draft.category_id) if draft.category_id else None
     preflight_sensitive = requires_sensitive_review(
@@ -646,6 +924,22 @@ def confirm_intake_draft(
         safety_flags=draft.safety_flags,
         category=category,
     )
+    policy_assignment = (
+        policy.payload.get("department_assignments", {}).get(
+            draft.category_id or "", {}
+        )
+        if policy is not None else {}
+    )
+    if policy_assignment:
+        result["department_id"] = policy_assignment["department_id"]
+        result["sla_days"] = policy_assignment["sla_days"]
+        result["assignee"] = policy_assignment.get("assignee") or (
+            category.default_assignee if category else None
+        )
+        result["reason"] = (
+            f"{result['reason']} Active policy {policy.version} supplied department "
+            "and SLA rules."
+        )
     if draft.llm_failed:
         result["decision"] = "HUMAN_REVIEW"
         result["reason"] = "Intake processing failed; human review is required."
@@ -673,6 +967,13 @@ def confirm_intake_draft(
     db.add(access)
     draft.status = "CONFIRMED"
     draft.ticket_id = grievance.id
+    if policy is not None:
+        db.add(CasePolicySnapshot(
+            grievance_id=grievance.id,
+            policy_version=policy.version,
+            policy_payload=policy.payload,
+            required_fields=list(policy.payload.get("required_fields", [])),
+        ))
     selected_issue = (
         draft.candidate_issues[draft.selected_issue_index]
         if draft.selected_issue_index is not None
@@ -698,9 +999,8 @@ def confirm_intake_draft(
         db,
         "INTAKE_CONFIRMED",
         draft.confidence,
-        result["reason"],
+        result["matched_rules"],
         reference_no=reference_no,
-        complaint_text=draft.current_text,
     )
     db.commit()
 
@@ -888,6 +1188,7 @@ def dispute_proposed_resolution(
     if proposal is None:
         raise HTTPException(status_code=409, detail="There is no proposed resolution.")
     if proposal.citizen_decision == "DISPUTED" and grievance.status == "REOPENED":
+        db.commit()
         return {
             "reference_no": reference_no,
             "status": grievance.status,
@@ -895,20 +1196,9 @@ def dispute_proposed_resolution(
         }
     if grievance.status != "RESOLUTION_PROPOSED" or proposal.citizen_decision != "AWAITING":
         raise HTTPException(status_code=409, detail="The proposed resolution is no longer open.")
-
-    proposal.citizen_decision = "DISPUTED"
-    proposal.decided_at = datetime.now(timezone.utc)
-    try:
-        transition_grievance(
-            db,
-            grievance,
-            "REOPENED",
-            actor="CITIZEN",
-            action="CITIZEN_DISPUTED_RESOLUTION",
-            reasoning="Citizen disputed the proposed resolution; case reopened.",
-        )
-    except InvalidStatusTransition as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    reopened = reopen_for_dispute(db, grievance, "CITIZEN")
+    if not reopened:
+        raise HTTPException(status_code=409, detail="The dispute has already been processed.")
     db.commit()
     return {
         "reference_no": reference_no,
@@ -948,7 +1238,7 @@ def officer_logout(
 @app.get("/officer/cases")
 def officer_queue(
     status: str | None = Query(default=None),
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     if status and status not in {
@@ -970,9 +1260,15 @@ def officer_queue(
         access = db.get(TicketAccess, grievance.id)
         assignment = db.get(CaseAssignment, grievance.id)
         category = db.get(Category, grievance.category_id) if grievance.category_id else None
-        if grievance.sensitive and user.role != "supervisor":
+        if (
+            grievance.sensitive
+            and user.role not in _IDENTITY_ACCESS_ROLES
+        ):
             summary = "Sensitive complaint; supervisor review required."
             summary_label = "Restricted"
+        elif _identity_hidden_from_user(grievance, user):
+            summary = "Identity-protected complaint; authorized review required."
+            summary_label = "Identity Protected"
         else:
             summary_source = (
                 (access.description or access.english_text)
@@ -1012,6 +1308,7 @@ def officer_queue(
             "sla_expected_days": sla_metrics["expected_days"],
             "status": grievance.status,
             "sensitive": grievance.sensitive,
+            "identity_hiding": grievance.identity_hiding is not False,
         })
     return cases
 
@@ -1019,15 +1316,16 @@ def officer_queue(
 @app.get("/officer/cases/{reference_no}")
 def officer_case_detail(
     reference_no: str,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
-    if grievance.sensitive and user.role != "supervisor":
+    if grievance.sensitive and user.role not in {"supervisor", "senior_officer", "administrator"}:
         raise HTTPException(
             status_code=403,
             detail="Sensitive case details are restricted to supervisors.",
         )
+    identity_protected = _identity_hidden_from_user(grievance, user)
     if grievance.sensitive:
         write_action_audit(
             db,
@@ -1066,12 +1364,12 @@ def officer_case_detail(
     return {
         "reference_no": grievance.reference_no,
         "status": grievance.status,
-        "original_text": grievance.original_text,
+        "original_text": None if identity_protected else grievance.original_text,
         "language": grievance.language,
         "category_id": grievance.category_id,
         "sensitive": grievance.sensitive,
-        "identity_hiding": grievance.identity_hiding,
-        "location": grievance.location,
+        "identity_hiding": grievance.identity_hiding is not False,
+        "location": None if identity_protected else grievance.location,
         "confidence": access.confidence if access else None,
         "policy_decision": access.policy_decision if access else "HUMAN_REVIEW",
         "policy_gate_reason": (
@@ -1100,7 +1398,9 @@ def officer_case_detail(
             ).all()
         ],
         "resolution": {
-            "proposal_text": proposal.proposal_text,
+            "proposal_text": (
+                None if identity_protected else proposal.proposal_text
+            ),
             "citizen_decision": proposal.citizen_decision,
             "revision": proposal.revision,
         } if proposal else None,
@@ -1120,7 +1420,8 @@ def officer_case_detail(
                 else None
             ),
             "matched_reference": (
-                duplicate_match.reference_no if duplicate_match else None
+                duplicate_match.reference_no
+                if duplicate_match and not identity_protected else None
             ),
             "score": duplicate.score,
             "meaning_score": duplicate.meaning_score,
@@ -1150,7 +1451,10 @@ def officer_case_detail(
             {
                 "actor": row.actor,
                 "action": row.action,
-                "reasoning": row.reasoning,
+                "reasoning": (
+                    "Identity-protected details are withheld."
+                    if identity_protected else row.reasoning
+                ),
                 "timestamp": row.timestamp,
             }
             for row in audit_rows
@@ -1161,7 +1465,7 @@ def officer_case_detail(
                 "event_type": row.event_type,
                 "status": row.status,
                 "attempts": row.attempts,
-                "last_error": row.last_error,
+                "last_error": None if identity_protected else row.last_error,
                 "sent_at": row.sent_at,
             }
             for row in outbox_rows
@@ -1173,7 +1477,7 @@ def officer_case_detail(
 def group_duplicate_case(
     reference_no: str,
     request: DuplicateGroupRequest,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
@@ -1207,11 +1511,11 @@ def group_duplicate_case(
 @app.post("/officer/cases/{reference_no}/duplicate/ungroup")
 def ungroup_duplicate_case(
     reference_no: str,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
-    if grievance.sensitive and user.role != "supervisor":
+    if grievance.sensitive and user.role not in {"supervisor", "senior_officer", "administrator"}:
         raise HTTPException(status_code=403, detail="Sensitive cases require supervisor handling.")
     assessment = ungroup_case(db, grievance)
     write_action_audit(
@@ -1232,7 +1536,7 @@ def ungroup_duplicate_case(
 @app.get("/officer/cases/{reference_no}/memory")
 def similar_historical_cases(
     reference_no: str,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
@@ -1240,6 +1544,11 @@ def similar_historical_cases(
         return {
             "matches": [],
             "message": "No similar case: sensitive complaints are excluded from case memory.",
+        }
+    if grievance.identity_hiding is not False:
+        return {
+            "matches": [],
+            "message": "No similar case: identity-protected complaints are excluded from case memory.",
         }
     if not grievance.category_id:
         return {"matches": [], "message": "No similar case: category is unavailable."}
@@ -1271,7 +1580,7 @@ def similar_historical_cases(
 
 @app.get("/officer/sla/clock")
 def get_sla_clock(
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     clock = db.get(SlaTestClock, 1)
@@ -1287,7 +1596,7 @@ def get_sla_clock(
 @app.post("/officer/sla/test-clock")
 def set_sla_test_clock(
     request: SlaTestClockRequest,
-    user: OfficerUser = Depends(require_roles("supervisor")),
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     clock = db.get(SlaTestClock, 1)
@@ -1322,17 +1631,18 @@ def set_sla_test_clock(
 
 @app.post("/officer/sla/run")
 def run_sla_job(
-    user: OfficerUser = Depends(require_roles("supervisor")),
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     result = run_sla_monitor(db)
+    result["sla_escalations"] = process_breached_alert_escalations(db, effective_now(db))
     result["effective_now"] = effective_now(db).isoformat()
     return result
 
 
 @app.get("/officer/sla/alerts")
 def sla_alert_queue(
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     alerts = db.scalars(
@@ -1341,7 +1651,7 @@ def sla_alert_queue(
     rows = []
     for alert in alerts:
         grievance = db.get(Grievance, alert.grievance_id)
-        if grievance is None or (grievance.sensitive and user.role != "supervisor"):
+        if grievance is None or (grievance.sensitive and user.role not in {"supervisor", "senior_officer", "administrator"}):
             continue
         rows.append({
             "id": alert.id,
@@ -1368,14 +1678,14 @@ def sla_alert_queue(
 @app.post("/officer/sla/alerts/{alert_id}/acknowledge")
 def acknowledge_sla_alert(
     alert_id: int,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     alert = db.get(SlaAlert, alert_id)
     if alert is None:
         raise HTTPException(status_code=404, detail="SLA alert not found.")
     grievance = db.get(Grievance, alert.grievance_id)
-    if grievance.sensitive and user.role != "supervisor":
+    if grievance.sensitive and user.role not in {"supervisor", "senior_officer", "administrator"}:
         raise HTTPException(status_code=403, detail="Sensitive case alerts require a supervisor.")
     if alert.acknowledged_at is None:
         alert.acknowledged_by = user.username
@@ -1397,14 +1707,14 @@ def acknowledge_sla_alert(
 @app.post("/officer/sla/alerts/{alert_id}/escalate")
 def escalate_sla_alert(
     alert_id: int,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     alert = db.get(SlaAlert, alert_id)
     if alert is None:
         raise HTTPException(status_code=404, detail="SLA alert not found.")
     grievance = db.get(Grievance, alert.grievance_id)
-    if grievance.sensitive and user.role != "supervisor":
+    if grievance.sensitive and user.role not in {"supervisor", "senior_officer", "administrator"}:
         raise HTTPException(status_code=403, detail="Sensitive case alerts require a supervisor.")
     if alert.escalated_at is None:
         alert.escalated_by = user.username
@@ -1425,7 +1735,7 @@ def escalate_sla_alert(
 
 @app.get("/officer/recurrence")
 def recurrence_queue(
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     signals = db.scalars(
@@ -1452,7 +1762,7 @@ def recurrence_queue(
 @app.post("/officer/recurrence/{signal_id}/acknowledge")
 def acknowledge_recurrence(
     signal_id: int,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     signal = db.get(RecurrenceSignal, signal_id)
@@ -1484,7 +1794,7 @@ def acknowledge_recurrence(
 def reassign_case(
     reference_no: str,
     request: ReassignRequest,
-    user: OfficerUser = Depends(require_roles("supervisor")),
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
@@ -1552,11 +1862,11 @@ def reassign_case(
 @app.post("/officer/cases/{reference_no}/claim")
 def claim_case(
     reference_no: str,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
-    if grievance.sensitive and user.role != "supervisor":
+    if grievance.sensitive and user.role not in {"supervisor", "senior_officer", "administrator"}:
         raise HTTPException(status_code=403, detail="Sensitive cases require supervisor handling.")
     if grievance.status != "SUBMITTED":
         raise HTTPException(status_code=409, detail="Only submitted cases can be claimed.")
@@ -1644,11 +1954,11 @@ def claim_case(
 @app.post("/officer/cases/{reference_no}/start-work")
 def start_case_work(
     reference_no: str,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
-    if grievance.sensitive and user.role != "supervisor":
+    if grievance.sensitive and user.role not in {"supervisor", "senior_officer", "administrator"}:
         raise HTTPException(status_code=403, detail="Sensitive cases require supervisor handling.")
     try:
         transition_grievance(
@@ -1669,7 +1979,7 @@ def start_case_work(
 def change_case_category(
     reference_no: str,
     request: CategoryChangeRequest,
-    user: OfficerUser = Depends(require_roles("supervisor")),
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
@@ -1738,8 +2048,8 @@ def change_case_category(
         f"policy decision {access.policy_decision}.",
     )
     write_ai_audit(
-        db, "POLICY_REEVALUATED", access.confidence, result["reason"],
-        reference_no=grievance.reference_no, complaint_text=grievance.original_text,
+        db, "POLICY_REEVALUATED", access.confidence, result["matched_rules"],
+        reference_no=grievance.reference_no,
     )
     work_order = enqueue_event(
         db,
@@ -1771,11 +2081,11 @@ def change_case_category(
 def propose_resolution(
     reference_no: str,
     request: ResolutionRequest,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
-    if grievance.sensitive and user.role != "supervisor":
+    if grievance.sensitive and user.role not in {"supervisor", "senior_officer", "administrator"}:
         raise HTTPException(status_code=403, detail="Sensitive cases require supervisor handling.")
     if grievance.status not in {"ASSIGNED", "IN_PROGRESS", "REOPENED"}:
         raise HTTPException(status_code=409, detail="Case is not ready for a resolution proposal.")
@@ -1833,17 +2143,30 @@ def propose_resolution(
 @app.post("/officer/cases/{reference_no}/close")
 def officer_close_case(
     reference_no: str,
-    user: OfficerUser = Depends(require_roles("officer", "supervisor")),
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     grievance = _case_by_reference(db, reference_no)
-    if grievance.sensitive and user.role != "supervisor":
+    if grievance.sensitive and user.role not in {"supervisor", "senior_officer", "administrator"}:
         raise HTTPException(status_code=403, detail="Sensitive cases require supervisor handling.")
     proposal = db.get(ResolutionProposal, grievance.id)
     if proposal is None or proposal.citizen_decision != "CONFIRMED":
         raise HTTPException(
             status_code=409,
             detail="Explicit citizen confirmation is required before closing.",
+        )
+    incomplete_tasks = db.scalar(
+        select(DepartmentTask.id)
+        .where(
+            DepartmentTask.grievance_id == grievance.id,
+            DepartmentTask.status != "COMPLETED",
+        )
+        .limit(1)
+    )
+    if incomplete_tasks is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="All linked department tasks must be completed before the grievance can close.",
         )
     try:
         close_grievance(db, grievance, user.username)
@@ -1856,7 +2179,7 @@ def officer_close_case(
 @app.post("/officer/outbox/{event_id}/retry")
 def retry_outbox_delivery(
     event_id: int,
-    user: OfficerUser = Depends(require_roles("supervisor")),
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer", "administrator")),
     db: Session = Depends(get_db),
 ):
     event = db.get(OutboxEvent, event_id)
@@ -1880,4 +2203,634 @@ def retry_outbox_delivery(
         "status": dispatched.status,
         "attempts": dispatched.attempts,
         "last_error": dispatched.last_error,
+    }
+
+
+@app.get("/admin/policies/active")
+def get_active_policy(
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer", "administrator")),
+    db: Session = Depends(get_db),
+):
+    policy = active_policy(db)
+    return {
+        "active": policy is not None,
+        "version": policy.version if policy else None,
+        "payload": policy.payload if policy else {},
+        "activated_at": policy.activated_at if policy else None,
+        "activated_by": policy.activated_by if policy else None,
+    }
+
+
+@app.post("/admin/policies/activate")
+def activate_live_policy(
+    request: PolicyActivateRequest,
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer", "administrator")),
+    db: Session = Depends(get_db),
+):
+    policy, message = activate_policy(db, request.payload, user.username)
+    if policy is None:
+        raise HTTPException(status_code=422, detail=message)
+    return {
+        "status": "ACTIVATED" if policy is not None else "REJECTED",
+        "version": policy.version,
+        "message": message,
+        "required_fields": required_fields_for_complaint(db),
+    }
+
+
+@app.get("/admin/policies/history")
+def policy_history(
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer", "administrator")),
+    db: Session = Depends(get_db),
+):
+    audits = db.scalars(
+        select(PolicyAuditLog).order_by(PolicyAuditLog.timestamp.desc(), PolicyAuditLog.id.desc())
+    ).all()
+    policies = db.scalars(
+        select(PolicyVersion).order_by(PolicyVersion.created_at.desc(), PolicyVersion.id.desc())
+    ).all()
+    return {
+        "policies": [
+            {
+                "version": policy.version,
+                "checksum": policy.checksum,
+                "is_active": policy.is_active,
+                "activated_at": policy.activated_at,
+                "activated_by": policy.activated_by,
+                "payload": policy.payload,
+            }
+            for policy in policies
+        ],
+        "audit": [
+            {
+                "version": row.version,
+                "actor": row.actor,
+                "action": row.action,
+                "result": row.result,
+                "reason": row.reason,
+                "timestamp": row.timestamp,
+            }
+            for row in audits
+        ],
+    }
+
+
+@app.get("/officer/security-events")
+def security_event_queue(
+    user: OfficerUser = Depends(require_roles("supervisor", "administrator")),
+    db: Session = Depends(get_db),
+):
+    events = db.scalars(
+        select(SecurityEvent).order_by(SecurityEvent.created_at.desc(), SecurityEvent.id.desc())
+    ).all()
+    return [
+        {
+            "id": event.id,
+            "actor": event.actor,
+            "reference_no": event.reference_no,
+            "event_type": event.event_type,
+            "reason": event.reason,
+            "blocked": event.blocked,
+            "details": event.details,
+            "created_at": event.created_at,
+        }
+        for event in events
+    ]
+
+
+@app.get("/officer/cases/{reference_no}/tasks")
+def linked_department_tasks(
+    reference_no: str,
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    if grievance.sensitive and user.role not in {"supervisor", "senior_officer"}:
+        raise HTTPException(status_code=403, detail="Sensitive case task details require senior review.")
+    identity_protected = _identity_hidden_from_user(grievance, user)
+    refresh_task_readiness(db, grievance.id)
+    db.commit()
+    tasks = db.scalars(
+        select(DepartmentTask)
+        .where(DepartmentTask.grievance_id == grievance.id)
+        .order_by(DepartmentTask.id)
+    ).all()
+    transfers = db.scalars(
+        select(DepartmentTransfer)
+        .where(DepartmentTransfer.task_id.in_([task.id for task in tasks]))
+        .order_by(DepartmentTransfer.created_at, DepartmentTransfer.id)
+    ).all() if tasks else []
+    return {
+        "tasks": [
+            {
+                "id": task.id,
+                "department_id": task.department_id,
+                "title": (
+                    "Identity-protected department task"
+                    if identity_protected else task.title
+                ),
+                "owner": task.owner,
+                "status": task.status,
+                "priority": task.priority,
+                "due_at": task.due_at,
+                "depends_on_task_id": task.depends_on_task_id,
+                "completed_at": task.completed_at,
+                "can_start": task.status == "READY",
+            }
+            for task in tasks
+        ],
+        "transfers": [
+            {
+                "id": transfer.id,
+                "task_id": transfer.task_id,
+                "from_department_id": transfer.from_department_id,
+                "to_department_id": transfer.to_department_id,
+                "transferred_by": transfer.transferred_by,
+                "reason": (
+                    "Transfer details are restricted."
+                    if identity_protected else transfer.reason
+                ),
+                "progress_delta": transfer.progress_delta,
+                "created_at": transfer.created_at,
+            }
+            for transfer in transfers
+        ],
+    }
+
+
+@app.post("/officer/cases/{reference_no}/tasks")
+def add_department_task(
+    reference_no: str,
+    request: DepartmentTaskRequest,
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer", "administrator")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    try:
+        task = create_department_task(
+            db,
+            grievance,
+            department_id=request.department_id,
+            title=request.title,
+            owner=request.owner,
+            due_at=request.due_at,
+            depends_on_task_id=request.depends_on_task_id,
+            priority=request.priority,
+        )
+        db.commit()
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {"task_id": task.id, "status": task.status, "owner": task.owner}
+
+
+@app.post("/officer/cases/{reference_no}/tasks/{task_id}/transfer")
+def transfer_linked_department_task(
+    reference_no: str,
+    task_id: int,
+    request: DepartmentTaskTransferRequest,
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    task = db.get(DepartmentTask, task_id)
+    if task is None or task.grievance_id != grievance.id:
+        raise HTTPException(status_code=404, detail="Department task not found.")
+    _ensure_sensitive_case_access(grievance, user)
+    try:
+        transfer_department_task(
+            db,
+            task,
+            to_department_id=request.to_department_id,
+            transferred_by=user.username,
+            reason=request.reason,
+            progress_made=request.progress_made,
+        )
+        db.commit()
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {"task_id": task.id, "status": task.status, "owner": task.owner}
+
+
+@app.post("/officer/cases/{reference_no}/tasks/{task_id}/complete")
+def complete_department_task(
+    reference_no: str,
+    task_id: int,
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    task = db.get(DepartmentTask, task_id)
+    if task is None or task.grievance_id != grievance.id:
+        raise HTTPException(status_code=404, detail="Department task not found.")
+    _ensure_sensitive_case_access(grievance, user)
+    if task.status != "READY":
+        raise HTTPException(status_code=409, detail="Task is waiting on dependencies or is already closed.")
+    task.status = "COMPLETED"
+    task.completed_at = datetime.now(timezone.utc)
+    refresh_task_readiness(db, grievance.id)
+    session = db
+    session.add(AuditLog(
+        actor=user.username,
+        action="DEPARTMENT_TASK_COMPLETED",
+        reference_no=grievance.reference_no,
+        model="WORKFLOW",
+        confidence=None,
+        reasoning=f"Department task {task.id} completed.",
+    ))
+    db.commit()
+    return {"task_id": task.id, "status": task.status}
+
+
+@app.post("/officer/cases/{reference_no}/evidence")
+def upload_repair_evidence(
+    reference_no: str,
+    request: EvidenceUploadRequest,
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    _ensure_sensitive_case_access(grievance, user)
+    if _identity_hidden_from_user(grievance, user):
+        raise HTTPException(
+            status_code=403,
+            detail="Evidence upload requires identity-authorized review.",
+        )
+    try:
+        evidence = store_evidence(
+            db,
+            grievance_id=grievance.id,
+            submitted_by=user.username,
+            evidence_type=request.evidence_type,
+            file_name=request.file_name,
+            mime_type=request.mime_type,
+            payload=request.payload,
+            gps_lat=request.gps_lat,
+            gps_lon=request.gps_lon,
+            captured_at=request.captured_at,
+        )
+        db.commit()
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=f"Evidence could not be stored: {type(error).__name__}") from error
+    return {
+        "evidence_id": evidence.id,
+        "sha256": evidence.sha256,
+        "perceptual_hash": evidence.perceptual_hash,
+        "assessment": "AWAITING_COMPARISON",
+    }
+
+
+@app.post("/officer/cases/{reference_no}/evidence/compare")
+def compare_repair_evidence(
+    reference_no: str,
+    request: EvidenceCompareRequest,
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    _ensure_sensitive_case_access(grievance, user)
+    if _identity_hidden_from_user(grievance, user):
+        raise HTTPException(
+            status_code=403,
+            detail="Evidence comparison requires identity-authorized review.",
+        )
+    try:
+        comparison = compare_evidence(
+            db,
+            grievance_id=grievance.id,
+            original_evidence_id=request.original_evidence_id,
+            submitted_evidence_id=request.submitted_evidence_id,
+        )
+        db.commit()
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {
+        "comparison_id": comparison.id,
+        "assessment": comparison.assessment,
+        "confidence": comparison.confidence,
+        "matched_evidence": comparison.matched_signals,
+        "suspicious_signals": comparison.suspicious_signals,
+        "uncertain_information": comparison.uncertain_signals,
+        "explanation": comparison.explanation,
+    }
+
+
+@app.get("/officer/cases/{reference_no}/evidence")
+def evidence_history(
+    reference_no: str,
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    _ensure_sensitive_case_access(grievance, user)
+    if _identity_hidden_from_user(grievance, user):
+        raise HTTPException(
+            status_code=403,
+            detail="Evidence details require identity-authorized review.",
+        )
+    evidence = db.scalars(
+        select(RepairEvidence)
+        .where(RepairEvidence.grievance_id == grievance.id)
+        .order_by(RepairEvidence.created_at, RepairEvidence.id)
+    ).all()
+    comparisons = db.scalars(
+        select(EvidenceComparison)
+        .where(EvidenceComparison.grievance_id == grievance.id)
+        .order_by(EvidenceComparison.created_at, EvidenceComparison.id)
+    ).all()
+    return {
+        "evidence": [
+            {
+                "id": row.id,
+                "submitted_by": row.submitted_by,
+                "evidence_type": row.evidence_type,
+                "file_name": row.file_name,
+                "mime_type": row.mime_type,
+                "sha256": row.sha256,
+                "gps_lat": row.gps_lat,
+                "gps_lon": row.gps_lon,
+                "captured_at": row.captured_at,
+                "created_at": row.created_at,
+            }
+            for row in evidence
+        ],
+        "comparisons": [
+            {
+                "id": row.id,
+                "original_evidence_id": row.original_evidence_id,
+                "submitted_evidence_id": row.submitted_evidence_id,
+                "assessment": row.assessment,
+                "confidence": row.confidence,
+                "matched_evidence": row.matched_signals,
+                "suspicious_signals": row.suspicious_signals,
+                "uncertain_information": row.uncertain_signals,
+                "explanation": row.explanation,
+                "reviewed_by": row.reviewed_by,
+                "reviewed_at": row.reviewed_at,
+            }
+            for row in comparisons
+        ],
+    }
+
+
+@app.post("/officer/hotspots/analyze")
+def refresh_hotspot_analysis(
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer")),
+    db: Session = Depends(get_db),
+):
+    analyses = analyze_hotspots(db)
+    return [
+        {
+            "id": row.id,
+            "category_id": row.category_id,
+            "location": row.location_label,
+            "incident_count": row.incident_count,
+            "supporting_case_ids": row.supporting_case_ids,
+            "possible_root_causes": row.possible_root_causes,
+            "confidence": row.confidence,
+            "uncertainty": row.uncertainty,
+            "recommendation": row.recommendation,
+            "period_start": row.period_start,
+            "period_end": row.period_end,
+        }
+        for row in analyses
+    ]
+
+
+@app.get("/officer/hotspots")
+def hotspot_queue(
+    user: OfficerUser = Depends(require_roles("officer", "supervisor", "senior_officer")),
+    db: Session = Depends(get_db),
+):
+    analyses = db.scalars(
+        select(HotspotAnalysis).order_by(HotspotAnalysis.confidence.desc(), HotspotAnalysis.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": row.id,
+            "category_id": row.category_id,
+            "location": row.location_label,
+            "incident_count": row.incident_count,
+            "supporting_case_ids": row.supporting_case_ids,
+            "possible_root_causes": row.possible_root_causes,
+            "confidence": row.confidence,
+            "uncertainty": row.uncertainty,
+            "recommendation": row.recommendation,
+            "period_start": row.period_start,
+            "period_end": row.period_end,
+        }
+        for row in analyses
+    ]
+
+
+@app.post("/intake/pending-submissions")
+def register_pending_submission(
+    request: PendingSubmissionRequest,
+    db: Session = Depends(get_db),
+):
+    existing = db.scalar(
+        select(PendingSubmission).where(
+            PendingSubmission.idempotency_key == request.idempotency_key
+        )
+    )
+    if existing is not None:
+        existing = _pending_submission_by_owner(
+            db,
+            request.idempotency_key,
+            request.owner_token,
+            citizen_id=request.citizen_id,
+            pending=existing,
+        )
+        return {
+            "idempotency_key": existing.idempotency_key,
+            "status": existing.status,
+            "reference_no": existing.reference_no,
+            "already_registered": True,
+        }
+    payload = dict(request.payload)
+    payload.pop("owner_token", None)
+    payload[_PENDING_OWNER_HASH_FIELD] = hashlib.sha256(
+        request.owner_token.encode("utf-8")
+    ).hexdigest()
+    pending = PendingSubmission(
+        idempotency_key=request.idempotency_key,
+        citizen_id=request.citizen_id,
+        payload=payload,
+        status="PENDING",
+    )
+    db.add(pending)
+    db.commit()
+    return {
+        "idempotency_key": pending.idempotency_key,
+        "status": pending.status,
+        "reference_no": None,
+        "already_registered": False,
+    }
+
+
+@app.post("/intake/pending-submissions/{idempotency_key}/retry")
+def retry_pending_submission(
+    idempotency_key: str,
+    request: PendingSubmissionRetryRequest,
+    db: Session = Depends(get_db),
+):
+    pending = _pending_submission_by_owner(
+        db,
+        idempotency_key,
+        request.owner_token,
+    )
+    if pending.status == "SUBMITTED" and pending.reference_no:
+        return {
+            "idempotency_key": pending.idempotency_key,
+            "status": pending.status,
+            "reference_no": pending.reference_no,
+            "already_submitted": True,
+        }
+
+    if pending.status == "PROCESSING":
+        processing_started = _safe_time(pending.updated_at)
+        if (
+            processing_started is not None
+            and datetime.now(timezone.utc) - processing_started < timedelta(minutes=5)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="This complaint submission is already being processed.",
+            )
+        pending.status = "PENDING"
+        db.commit()
+
+    claimed = db.execute(
+        update(PendingSubmission)
+        .where(
+            PendingSubmission.id == pending.id,
+            PendingSubmission.status == "PENDING",
+        )
+        .values(
+            status="PROCESSING",
+            retry_count=PendingSubmission.retry_count + 1,
+            updated_at=datetime.now(timezone.utc),
+        )
+    )
+    if claimed.rowcount != 1:
+        db.refresh(pending)
+        if pending.status == "SUBMITTED" and pending.reference_no:
+            return {
+                "idempotency_key": pending.idempotency_key,
+                "status": pending.status,
+                "reference_no": pending.reference_no,
+                "already_submitted": True,
+            }
+        raise HTTPException(status_code=409, detail="Submission retry is already in progress.")
+    db.commit()
+    db.refresh(pending)
+
+    payload = dict(pending.payload)
+    text = str(payload.get("text", "")).strip()
+    language = payload.get("language")
+    if not text:
+        pending.status = "FAILED"
+        pending.last_error = "Missing complaint text"
+        db.commit()
+        return {
+            "idempotency_key": pending.idempotency_key,
+            "status": pending.status,
+            "reference_no": None,
+            "already_submitted": False,
+        }
+
+    draft_id = payload.get("draft_id")
+    draft = db.get(IntakeDraft, draft_id) if isinstance(draft_id, str) else None
+    if draft is not None and draft.status == "CONFIRMED" and draft.ticket_id is not None:
+        grievance = db.get(Grievance, draft.ticket_id)
+        if grievance is None:
+            raise HTTPException(status_code=409, detail="Confirmed draft has no grievance.")
+        pending.status = "SUBMITTED"
+        pending.grievance_id = grievance.id
+        pending.reference_no = grievance.reference_no
+        pending.last_error = None
+        db.commit()
+        return {
+            "idempotency_key": pending.idempotency_key,
+            "status": pending.status,
+            "reference_no": pending.reference_no,
+            "already_submitted": True,
+        }
+
+    access_token = secrets.token_urlsafe(32)
+    if draft is None:
+        draft = IntakeDraft(
+            id=secrets.token_urlsafe(18),
+            access_token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
+            original_text=text,
+            current_text=text,
+            preferred_language=str(language or ""),
+            conversation=[],
+            questions_asked=[],
+            safety_flags=[],
+        )
+        db.add(draft)
+        payload["draft_id"] = draft.id
+        pending.payload = payload
+        db.flush()
+    else:
+        draft.access_token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+
+    try:
+        _run_intake(db, draft)
+        db.commit()
+        confirmed = confirm_intake_draft(
+            draft.id,
+            f"Bearer {access_token}",
+            db,
+        )
+        grievance = db.scalar(
+            select(Grievance).where(
+                Grievance.reference_no == confirmed["reference_no"]
+            )
+        )
+        pending.status = "SUBMITTED"
+        pending.grievance_id = grievance.id if grievance else None
+        pending.reference_no = confirmed["reference_no"]
+        pending.last_error = None
+        db.commit()
+    except Exception:
+        db.rollback()
+        current = db.get(PendingSubmission, pending.id)
+        if current is not None and current.status == "PROCESSING":
+            current.status = "PENDING"
+            db.commit()
+        raise
+    return {
+        "idempotency_key": pending.idempotency_key,
+        "status": pending.status,
+        "reference_no": pending.reference_no,
+        "already_submitted": False,
+    }
+
+
+@app.post("/officer/cases/{reference_no}/escalate")
+def escalate_case_now(
+    reference_no: str,
+    reason: str = "Missed SLA deadline.",
+    user: OfficerUser = Depends(require_roles("supervisor", "senior_officer")),
+    db: Session = Depends(get_db),
+):
+    grievance = _case_by_reference(db, reference_no)
+    event = escalate_missed_sla(
+        db,
+        grievance,
+        reason=reason,
+        now=effective_now(db),
+        stage=grievance.status,
+    )
+    db.commit()
+    if event is None:
+        raise HTTPException(status_code=409, detail="Case is not eligible for escalation.")
+    return {
+        "reference_no": grievance.reference_no,
+        "from_authority": event.from_authority,
+        "to_authority": event.to_authority,
+        "deadline": event.deadline,
+        "reason": event.reason,
+        "status": event.status,
     }

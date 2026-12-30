@@ -5,14 +5,24 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core import config
-from app.core.masking import mask_text
+from app.core.masking import MASKING_POLICY_VERSION, mask_text
 from app.core.memory import (
     EmbeddingProvider,
     embed_texts_cached,
     embedding_model_name,
     get_local_e5_embedder,
 )
-from app.db.models import Base, CaseMemoryEmbedding, History, MemoryIndexState
+from app.db.models import (
+    Base,
+    CaseMemoryEmbedding,
+    History,
+    MemoryIndexState,
+    TextEmbeddingCache,
+)
+
+
+def _index_signature(embedder: EmbeddingProvider) -> str:
+    return f"{embedding_model_name(embedder)}|{MASKING_POLICY_VERSION}"
 
 
 def _text_field(data: dict, *keys: str) -> str:
@@ -30,8 +40,16 @@ def _days_taken(submission_date: date, resolution_date: date | None) -> int | No
 
 
 def reindex_history(session: Session, embedder: EmbeddingProvider) -> int:
+    signature = _index_signature(embedder)
+    index_state = session.get(MemoryIndexState, 1)
+    if index_state is None or index_state.model_name != signature:
+        session.execute(delete(TextEmbeddingCache))
+
     histories = session.scalars(
-        select(History).where(History.sensitive.is_(False)).order_by(History.grievance_id)
+        select(History).where(
+            History.sensitive.is_(False),
+            History.identity_hiding.is_(False),
+        ).order_by(History.grievance_id)
     ).all()
     documents = [mask_text(row.complaint_text) for row in histories]
     vectors = embed_texts_cached(
@@ -58,14 +76,13 @@ def reindex_history(session: Session, embedder: EmbeddingProvider) -> int:
             days_taken=_days_taken(history.submission_date, history.resolution_date),
             feedback=feedback,
         ))
-    index_state = session.get(MemoryIndexState, 1)
     if index_state is None:
         index_state = MemoryIndexState(
             id=1,
-            model_name=embedding_model_name(embedder),
+            model_name=signature,
         )
     else:
-        index_state.model_name = embedding_model_name(embedder)
+        index_state.model_name = signature
         index_state.indexed_at = datetime.now(timezone.utc)
     session.add(index_state)
     session.commit()
@@ -74,7 +91,7 @@ def reindex_history(session: Session, embedder: EmbeddingProvider) -> int:
 
 def ensure_history_index_current(session: Session, embedder: EmbeddingProvider) -> bool:
     state = session.get(MemoryIndexState, 1)
-    if state and state.model_name == embedding_model_name(embedder):
+    if state and state.model_name == _index_signature(embedder):
         return False
     reindex_history(session, embedder)
     return True

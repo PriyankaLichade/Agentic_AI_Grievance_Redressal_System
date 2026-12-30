@@ -26,6 +26,71 @@ def test_safety_screen_returns_each_distinct_signal_once():
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "Someone is outside threatening to attack me right now.",
+        "I will kill you; he is standing outside my home right now.",
+        "मुझे मारने की धमकी; वह अभी बाहर खड़ा है।",
+        "मला मारण्याची धमकी; तो आत्ता बाहेर उभा आहे.",
+        "mujhe maarne ki dhamki; woh abhi bahar khada hai",
+        "mala maranyachi dhamki; to aata baher ubha aahe",
+    ],
+)
+def test_imminent_violence_threat_is_immediate_in_supported_languages(text):
+    flags = screen_text(text)
+
+    assert "VIOLENCE_THREAT" in flags
+    assert has_immediate_danger(flags)
+
+
+def test_non_imminent_violence_threat_requires_review_without_emergency():
+    flags = screen_text(
+        "He said 'I will kill you' last month; right now I am reporting it."
+    )
+
+    assert "VIOLENCE_THREAT" in flags
+    assert not has_immediate_danger(flags)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "What if he says 'I will kill you' right now?",
+        "कल्पना कीजिए कि वह अभी मुझे मारने की धमकी दे रहा है।",
+        "समजा तो आत्ता मला मारण्याची धमकी देत आहे.",
+        "Maan lo woh abhi mujhe maarne ki dhamki de raha hai.",
+    ],
+)
+def test_hypothetical_violence_is_reviewed_without_immediate_danger(text):
+    flags = screen_text(text)
+
+    assert "VIOLENCE_THREAT" in flags
+    assert not has_immediate_danger(flags)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He said 'I will kill you' last month when he was outside my home.",
+        "पिछले महीने उसने मुझे मारने की धमकी दी थी और वह मेरे घर के बाहर था।",
+        "गेल्या महिन्यात त्याने मला मारण्याची धमकी दिली आणि तो माझ्या घराबाहेर होता.",
+        "Pichle mahine usne mujhe maarne ki dhamki di; woh mere ghar ke bahar tha.",
+        "What if I am in danger?",
+        "I was under attack last week.",
+    ],
+)
+def test_historical_or_hypothetical_safety_language_is_not_immediate(text):
+    assert not has_immediate_danger(screen_text(text))
+
+
+def test_hypothetical_context_does_not_suppress_a_separate_current_danger():
+    flags = screen_text("What if I am in danger? I am in danger right now.")
+
+    assert "IMMEDIATE_DANGER" in flags
+    assert has_immediate_danger(flags)
+
+
+@pytest.mark.parametrize(
     ("text", "expected"),
     [
         ("sexual harassment at work", "SENSITIVE_HARASSMENT"),

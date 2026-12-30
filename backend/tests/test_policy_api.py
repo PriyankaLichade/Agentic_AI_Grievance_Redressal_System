@@ -3,8 +3,34 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.core.extensions import validate_policy_payload
 from app.db.models import AuditLog, Base, Category, Department, Grievance
 from app.main import app, get_db
+
+
+def test_policy_payload_rejects_unknown_fields_and_boolean_sla_values():
+    base_payload = {
+        "version": "V2",
+        "department_assignments": {
+            "CAT-X": {"department_id": "DEPT-X", "sla_days": 3},
+        },
+    }
+
+    valid, reason = validate_policy_payload({
+        **base_payload,
+        "citizen_note": "My name is Priya Sharma at 42 Cedar Road.",
+    })
+    assert valid is False
+    assert reason == "Policy payload contains unsupported fields."
+
+    valid, reason = validate_policy_payload({
+        "version": "V2",
+        "department_assignments": {
+            "CAT-X": {"department_id": "DEPT-X", "sla_days": True},
+        },
+    })
+    assert valid is False
+    assert "positive integer" in reason
 
 
 def test_policy_evaluate_is_a_dry_run_and_uses_database_category():
@@ -48,7 +74,11 @@ def test_policy_evaluate_is_a_dry_run_and_uses_database_category():
                 json={
                     "category_id": "CAT-X",
                     "confidence": 0.9,
-                    "complaint_text": "A routine invented complaint.",
+                    "complaint_text": (
+                        "Water outage near Ward 12 on Main Road. My name is "
+                        "Priya Sharma; my home address is 42 Cedar Road. Call "
+                        "9876543210, email help@example.org, Aadhaar 1234 5678 9012."
+                    ),
                 },
             )
         assert response.status_code == 200
@@ -63,6 +93,15 @@ def test_policy_evaluate_is_a_dry_run_and_uses_database_category():
             assert audit.actor == "AI_SYSTEM"
             assert audit.action == "POLICY_EVALUATED"
             assert audit.model == "rules"
+            assert audit.reasoning == "POLICY_RULES:NONE"
+            for pii in (
+                "Priya Sharma",
+                "42 Cedar Road",
+                "9876543210",
+                "help@example.org",
+                "1234 5678 9012",
+            ):
+                assert pii not in audit.reasoning
     finally:
         app.dependency_overrides.pop(get_db, None)
         del app.state.database_engine

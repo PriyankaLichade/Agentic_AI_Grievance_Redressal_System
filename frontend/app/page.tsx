@@ -6,15 +6,40 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import { api, Draft } from "./lib/api";
 
 type ChatMessage = { role: "citizen" | "assistant"; text: string };
-type SavedDraft = { token: string; draft: Draft; messages: ChatMessage[] };
+type PendingSubmission = {
+  idempotency_key: string;
+  owner_token?: string;
+  citizen_id: string;
+  payload: Record<string, unknown>;
+};
+type SavedDraft = {
+  token: string;
+  draft: Draft;
+  messages: ChatMessage[];
+  confirmPending?: boolean;
+  ticket?: { reference: string; token: string };
+  submissionId?: string;
+  relatedDrafts?: SavedDraft[];
+};
 
 const STORAGE_KEY = "district-grievance-draft";
+const PENDING_KEY = "district-grievance-pending";
+
+function createSecureToken(): string | null {
+  const cryptoProvider = globalThis.crypto;
+  if (!cryptoProvider?.getRandomValues) return null;
+  const bytes = cryptoProvider.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 export default function HomePage() {
   const [language, setLanguage] = useState("English");
   const [text, setText] = useState("");
   const [draft, setDraft] = useState<Draft | null>(null);
   const [draftToken, setDraftToken] = useState("");
+  const [relatedDrafts, setRelatedDrafts] = useState<SavedDraft[]>([]);
+  const [relatedInputs, setRelatedInputs] = useState<Record<string, string>>({});
+  const [submissionId, setSubmissionId] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState("");
@@ -26,14 +51,16 @@ export default function HomePage() {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const saved = sessionStorage.getItem(STORAGE_KEY);
+    const saved = localStorage.getItem(STORAGE_KEY);
     if (saved) {
       const value = JSON.parse(saved) as SavedDraft;
       setDraft(value.draft);
       setDraftToken(value.token);
       setMessages(value.messages);
+      setRelatedDrafts(value.relatedDrafts ?? []);
+      setSubmissionId(value.submissionId ?? "");
     }
-    const savedTicket = sessionStorage.getItem("district-grievance-ticket");
+    const savedTicket = localStorage.getItem("district-grievance-ticket");
     if (savedTicket) {
       const value = JSON.parse(savedTicket) as { reference: string; token: string };
       setTicket(value);
@@ -41,17 +68,163 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
+    async function retryPending() {
+      if (!navigator.onLine) return;
+      const queue = JSON.parse(
+        localStorage.getItem(PENDING_KEY) ?? "[]",
+      ) as PendingSubmission[];
+      const remaining = [];
+      for (const item of queue) {
+        try {
+          const ownerToken = item.owner_token ?? createSecureToken();
+          if (!ownerToken) {
+            remaining.push(item);
+            continue;
+          }
+          item.owner_token = ownerToken;
+          localStorage.setItem(PENDING_KEY, JSON.stringify(queue));
+          await api.registerPendingSubmission(
+            item.idempotency_key,
+            item.citizen_id,
+            ownerToken,
+            item.payload,
+          );
+          await api.retryPendingSubmission(item.idempotency_key, ownerToken);
+        } catch {
+          remaining.push(item);
+        }
+      }
+      localStorage.setItem(PENDING_KEY, JSON.stringify(remaining));
+      const savedDraft = localStorage.getItem(STORAGE_KEY);
+      if (savedDraft) {
+        const value = JSON.parse(savedDraft) as SavedDraft;
+        let nextDraft = value.draft;
+        let nextRelatedDrafts = value.relatedDrafts ?? [];
+        let nextTicket: { reference: string; token: string } | undefined;
+        if (value.confirmPending && value.draft.status === "DRAFT") {
+          try {
+            const result = await api.confirm(value.draft.draft_id, value.token);
+            nextTicket = {
+              reference: result.reference_no,
+              token: result.ticket_access_token,
+            };
+            localStorage.setItem(
+              "district-grievance-ticket",
+              JSON.stringify(nextTicket),
+            );
+            nextDraft = { ...value.draft, status: "CONFIRMED" };
+          } catch {
+            setError("Your confirmation is saved and will retry when connected.");
+          }
+        }
+        for (const related of nextRelatedDrafts) {
+          if (!related.confirmPending || related.draft.status !== "DRAFT") continue;
+          try {
+            const result = await api.confirm(related.draft.draft_id, related.token);
+            const relatedTicket = {
+              reference: result.reference_no,
+              token: result.ticket_access_token,
+            };
+            related.ticket = relatedTicket;
+            related.draft = { ...related.draft, status: "CONFIRMED" };
+            related.confirmPending = false;
+          } catch {
+            setError("A saved report confirmation will retry when connected.");
+          }
+        }
+        if (nextTicket) setTicket(nextTicket);
+        setDraft(nextDraft);
+        setRelatedDrafts(nextRelatedDrafts);
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({
+            ...value,
+            draft: nextDraft,
+            relatedDrafts: nextRelatedDrafts,
+            confirmPending:
+              value.confirmPending && nextDraft.status === "DRAFT",
+          }),
+        );
+      }
+    }
+    window.addEventListener("online", retryPending);
+    void retryPending();
+    return () => window.removeEventListener("online", retryPending);
+  }, []);
+
+  useEffect(() => {
     scrollRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, draft?.question]);
 
-  function saveDraft(nextDraft: Draft, token = draftToken, nextMessages = messages) {
+  function saveDraft(
+    nextDraft: Draft,
+    token = draftToken,
+    nextMessages = messages,
+    nextRelatedDrafts = relatedDrafts,
+    nextSubmissionId = submissionId,
+  ) {
     setDraft(nextDraft);
     setDraftToken(token);
     setMessages(nextMessages);
-    sessionStorage.setItem(
+    setRelatedDrafts(nextRelatedDrafts);
+    setSubmissionId(nextSubmissionId);
+    localStorage.setItem(
       STORAGE_KEY,
-      JSON.stringify({ draft: nextDraft, token, messages: nextMessages }),
+      JSON.stringify({
+        draft: nextDraft,
+        token,
+        messages: nextMessages,
+        relatedDrafts: nextRelatedDrafts,
+        submissionId: nextSubmissionId,
+      }),
     );
+  }
+
+  function saveRelatedDrafts(nextRelatedDrafts: SavedDraft[]) {
+    setRelatedDrafts(nextRelatedDrafts);
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) {
+      const value = JSON.parse(saved) as SavedDraft;
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ ...value, relatedDrafts: nextRelatedDrafts }),
+      );
+    }
+  }
+
+  async function queuePendingSubmission(message: string): Promise<boolean> {
+    const idempotencyKey = createSecureToken();
+    const ownerToken = createSecureToken();
+    if (!idempotencyKey || !ownerToken) {
+      setError("Secure offline submission is not available in this browser.");
+      return false;
+    }
+    const queue = JSON.parse(
+      localStorage.getItem(PENDING_KEY) ?? "[]",
+    ) as PendingSubmission[];
+    const payload = { text: message, language };
+    queue.push({
+      idempotency_key: idempotencyKey,
+      owner_token: ownerToken,
+      citizen_id: "citizen-browser",
+      payload,
+    });
+    localStorage.setItem(PENDING_KEY, JSON.stringify(queue));
+    if (navigator.onLine) {
+      try {
+        await api.registerPendingSubmission(
+          idempotencyKey,
+          "citizen-browser",
+          ownerToken,
+          payload,
+        );
+      } catch {
+        setError("The complaint is saved on this device and will retry when connected.");
+        return true;
+      }
+    }
+    setError("You are offline. The complaint is saved and will be submitted once connectivity returns.");
+    return true;
   }
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
@@ -63,11 +236,31 @@ export default function HomePage() {
     try {
       if (!draft) {
         const result = await api.startDraft(message, language);
-        const nextMessages: ChatMessage[] = [{ role: "citizen", text: message }];
-        if (result.draft.question) {
-          nextMessages.push({ role: "assistant", text: result.draft.question });
+        const group = result.drafts && result.drafts.length > 0
+          ? result.drafts
+          : [{ draft: result.draft, access_token: result.access_token }];
+        const messagesFor = (issue: Draft): ChatMessage[] => [
+          { role: "citizen", text: message },
+          ...(issue.question
+            ? [{ role: "assistant" as const, text: issue.question }]
+            : []),
+        ];
+        const primary = group[0];
+        if (!primary) {
+          throw new Error("The intake service did not return a grievance draft.");
         }
-        saveDraft(result.draft, result.access_token, nextMessages);
+        const otherDrafts: SavedDraft[] = group.slice(1).map((item) => ({
+          draft: item.draft,
+          token: item.access_token,
+          messages: messagesFor(item.draft),
+        }));
+        saveDraft(
+          primary.draft,
+          primary.access_token,
+          messagesFor(primary.draft),
+          otherDrafts,
+          result.submission_id ?? "",
+        );
       } else {
         const result = await api.reply(draft.draft_id, draftToken, message);
         const nextMessages = [...messages, { role: "citizen" as const, text: message }];
@@ -78,6 +271,12 @@ export default function HomePage() {
       }
       setText("");
     } catch (requestError) {
+      if (!navigator.onLine) {
+        const queued = await queuePendingSubmission(message);
+        if (queued) setText("");
+        setBusy(false);
+        return;
+      }
       setError(
         requestError instanceof Error ? requestError.message : "Please try again.",
       );
@@ -115,7 +314,7 @@ export default function HomePage() {
     setError("");
     try {
       const result = await api.confirm(draft.draft_id, draftToken);
-      sessionStorage.setItem(
+      localStorage.setItem(
         "district-grievance-ticket",
         JSON.stringify({
           reference: result.reference_no,
@@ -126,6 +325,23 @@ export default function HomePage() {
       const confirmedDraft = { ...draft, status: "CONFIRMED" };
       saveDraft(confirmedDraft);
     } catch (requestError) {
+      if (!navigator.onLine) {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        const value = saved ? JSON.parse(saved) as SavedDraft : {
+          draft,
+          token: draftToken,
+          messages,
+          relatedDrafts,
+          submissionId,
+        };
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({ ...value, confirmPending: true }),
+        );
+        setError("Your confirmation is saved and will retry when connected.");
+        setBusy(false);
+        return;
+      }
       setError(
         requestError instanceof Error ? requestError.message : "Please try again.",
       );
@@ -140,11 +356,7 @@ export default function HomePage() {
     setError("");
     try {
       await api.cancel(draft.draft_id, draftToken);
-      sessionStorage.removeItem(STORAGE_KEY);
-      setDraft(null);
-      setDraftToken("");
-      setMessages([]);
-      setTicket(null);
+      saveDraft({ ...draft, status: "CANCELLED" });
       setEditing(false);
     } catch (requestError) {
       setError(
@@ -157,12 +369,20 @@ export default function HomePage() {
 
   async function startNewComplaint() {
     if (busy) return;
-    if (draft?.status === "DRAFT") {
+    const openRelatedDrafts = relatedDrafts.filter(
+      (item) => item.draft.status === "DRAFT",
+    );
+    if (draft?.status === "DRAFT" || openRelatedDrafts.length > 0) {
       if (!window.confirm("Discard this draft and start a new complaint?")) return;
       setBusy(true);
       setError("");
       try {
-        await api.cancel(draft.draft_id, draftToken);
+        if (draft?.status === "DRAFT") {
+          await api.cancel(draft.draft_id, draftToken);
+        }
+        for (const item of openRelatedDrafts) {
+          await api.cancel(item.draft.draft_id, item.token);
+        }
       } catch (requestError) {
         setError(
           requestError instanceof Error ? requestError.message : "Please try again.",
@@ -172,14 +392,116 @@ export default function HomePage() {
         setBusy(false);
       }
     }
-    sessionStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(STORAGE_KEY);
     setDraft(null);
     setDraftToken("");
+    setRelatedDrafts([]);
+    setRelatedInputs({});
+    setSubmissionId("");
     setMessages([]);
     setText("");
     setError("");
     setTicket(null);
     setEditing(false);
+  }
+
+  async function replyToRelatedDraft(item: SavedDraft) {
+    const reply = (relatedInputs[item.draft.draft_id] ?? "").trim();
+    if (!reply || busy || item.draft.status !== "DRAFT") return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.reply(item.draft.draft_id, item.token, reply);
+      const nextMessages: ChatMessage[] = [
+        ...item.messages,
+        { role: "citizen", text: reply },
+        ...(result.draft.question
+          ? [{ role: "assistant" as const, text: result.draft.question }]
+          : []),
+      ];
+      saveRelatedDrafts(
+        relatedDrafts.map((current) =>
+          current.draft.draft_id === item.draft.draft_id
+            ? { ...current, draft: result.draft, messages: nextMessages }
+            : current,
+        ),
+      );
+      setRelatedInputs((current) => ({
+        ...current,
+        [item.draft.draft_id]: "",
+      }));
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error ? requestError.message : "Please try again.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmRelatedDraft(item: SavedDraft) {
+    if (busy || item.draft.status !== "DRAFT") return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.confirm(item.draft.draft_id, item.token);
+      const ticketResult = {
+        reference: result.reference_no,
+        token: result.ticket_access_token,
+      };
+      saveRelatedDrafts(
+        relatedDrafts.map((current) =>
+          current.draft.draft_id === item.draft.draft_id
+            ? {
+                ...current,
+                draft: { ...current.draft, status: "CONFIRMED" },
+                ticket: ticketResult,
+                confirmPending: false,
+              }
+            : current,
+        ),
+      );
+    } catch (requestError) {
+      if (!navigator.onLine) {
+        saveRelatedDrafts(
+          relatedDrafts.map((current) =>
+            current.draft.draft_id === item.draft.draft_id
+              ? { ...current, confirmPending: true }
+              : current,
+          ),
+        );
+        setError("This report is saved and will be submitted when connected.");
+        setBusy(false);
+        return;
+      }
+      setError(
+        requestError instanceof Error ? requestError.message : "Please try again.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelRelatedDraft(item: SavedDraft) {
+    if (busy || item.draft.status !== "DRAFT") return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.cancel(item.draft.draft_id, item.token);
+      saveRelatedDrafts(
+        relatedDrafts.map((current) =>
+          current.draft.draft_id === item.draft.draft_id
+            ? { ...current, draft: { ...current.draft, status: "CANCELLED" } }
+            : current,
+        ),
+      );
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error ? requestError.message : "Please try again.",
+      );
+    } finally {
+      setBusy(false);
+    }
   }
 
   const canSend = !draft || (draft.status === "DRAFT" && !draft.llm_failed);
@@ -393,6 +715,12 @@ export default function HomePage() {
               {draft.question}
             </p>
           )}
+          {draft.human_review_required && (
+            <p className="mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-950">
+              Some details could not be verified confidently. This report will
+              be sent for human review.
+            </p>
+          )}
           {draft.candidate_issues.length > 1 && draft.selected_issue_index === null && (
             <ol className="mt-3 list-inside list-decimal space-y-1 text-sm text-slate-700">
               {draft.candidate_issues.map((issue, index) => (
@@ -405,7 +733,12 @@ export default function HomePage() {
             <div className="mt-5 flex flex-wrap gap-2">
               <button
                 className="rounded-xl bg-emerald-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-900"
-                disabled={busy}
+                disabled={
+                  busy ||
+                  draft.missing_details.some((detail) =>
+                    detail.startsWith("policy_required:"),
+                  )
+                }
                 onClick={confirmDraft}
                 type="button"
               >
@@ -436,6 +769,155 @@ export default function HomePage() {
               </button>
             </div>
           )}
+        </section>
+      )}
+
+      {relatedDrafts.length > 0 && (
+        <section
+          aria-label="Additional independent grievance drafts"
+          className="mt-5 space-y-4"
+        >
+          <h2 className="text-lg font-bold">Other issues from your message</h2>
+          {relatedDrafts.map((item) => (
+            <article
+              className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6"
+              key={item.draft.draft_id}
+            >
+              <p className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+                {item.draft.status === "CONFIRMED"
+                  ? "Submitted separate report"
+                  : item.draft.status === "CANCELLED"
+                    ? "Cancelled separate report"
+                    : "Independent draft review"}
+              </p>
+              <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">
+                <div className="rounded-xl bg-slate-50 p-3 sm:col-span-2">
+                  <dt className="font-semibold text-slate-600">Issue evidence</dt>
+                  <dd className="mt-1 whitespace-pre-wrap">
+                    {item.draft.evidence ?? item.draft.current_text}
+                  </dd>
+                </div>
+                <div className="rounded-xl bg-slate-50 p-3 sm:col-span-2">
+                  <dt className="font-semibold text-slate-600">Original message</dt>
+                  <dd className="mt-1 whitespace-pre-wrap">
+                    {item.draft.original_text}
+                  </dd>
+                </div>
+                <div className="rounded-xl bg-slate-50 p-3">
+                  <dt className="font-semibold text-slate-600">English version</dt>
+                  <dd className="mt-1">
+                    {item.draft.english_text ?? "Not available yet"}
+                  </dd>
+                </div>
+                <div className="rounded-xl bg-slate-50 p-3">
+                  <dt className="font-semibold text-slate-600">Category</dt>
+                  <dd className="mt-1">
+                    {item.draft.category_id ?? "No match — human review"}
+                  </dd>
+                </div>
+                <div className="rounded-xl bg-slate-50 p-3">
+                  <dt className="font-semibold text-slate-600">Location</dt>
+                  <dd className="mt-1">
+                    {item.draft.location?.value ?? "Not provided"}
+                    {item.draft.location?.status === "unverified"
+                      ? " · unverified"
+                      : ""}
+                  </dd>
+                </div>
+                <div className="rounded-xl bg-slate-50 p-3">
+                  <dt className="font-semibold text-slate-600">Urgency</dt>
+                  <dd className="mt-1">{item.draft.urgency ?? "Not specified"}</dd>
+                </div>
+              </dl>
+              {item.draft.question && !item.draft.llm_failed && (
+                <p className="mt-3 rounded-xl bg-blue-50 p-3 text-sm text-blue-950">
+                  {item.draft.question}
+                </p>
+              )}
+              {item.messages.length > 0 && (
+                <div className="mt-3 space-y-2 rounded-xl bg-slate-50 p-3">
+                  {item.messages.map((message, index) => (
+                    <p
+                      className="whitespace-pre-wrap text-sm text-slate-700"
+                      key={`${item.draft.draft_id}-${index}`}
+                    >
+                      <strong>
+                        {message.role === "citizen" ? "You" : "Intake"}:
+                      </strong>{" "}
+                      {message.text}
+                    </p>
+                  ))}
+                </div>
+              )}
+              {item.draft.human_review_required && (
+                <p className="mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-950">
+                  Some details could not be verified confidently. This report will
+                  be sent for human review.
+                </p>
+              )}
+              {item.draft.status === "DRAFT" && (
+                <>
+                  <label
+                    className="sr-only"
+                    htmlFor={`related-reply-${item.draft.draft_id}`}
+                  >
+                    Reply to this report&apos;s follow-up
+                  </label>
+                  <textarea
+                    className="mt-3 min-h-16 w-full rounded-xl border border-slate-300 p-3 text-sm"
+                    id={`related-reply-${item.draft.draft_id}`}
+                    onChange={(event) =>
+                      setRelatedInputs((current) => ({
+                        ...current,
+                        [item.draft.draft_id]: event.target.value,
+                      }))
+                    }
+                    placeholder="Add information for this issue only"
+                    value={relatedInputs[item.draft.draft_id] ?? ""}
+                  />
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold"
+                      disabled={busy || !relatedInputs[item.draft.draft_id]?.trim()}
+                      onClick={() => void replyToRelatedDraft(item)}
+                      type="button"
+                    >
+                      Reply
+                    </button>
+                    <button
+                      className="rounded-xl bg-emerald-800 px-4 py-2 text-sm font-semibold text-white"
+                      disabled={
+                        busy ||
+                        item.draft.missing_details.some((detail) =>
+                          detail.startsWith("policy_required:"),
+                        )
+                      }
+                      onClick={() => void confirmRelatedDraft(item)}
+                      type="button"
+                    >
+                      Confirm this report
+                    </button>
+                    <button
+                      className="rounded-xl border border-red-200 px-4 py-2 text-sm font-semibold text-red-800"
+                      disabled={busy}
+                      onClick={() => void cancelRelatedDraft(item)}
+                      type="button"
+                    >
+                      Cancel this report
+                    </button>
+                  </div>
+                </>
+              )}
+              {item.ticket && (
+                <div className="mt-3 rounded-xl bg-emerald-50 p-3 text-sm">
+                  Reference number: <strong>{item.ticket.reference}</strong>
+                  <p className="mt-1 break-all text-xs text-slate-700">
+                    Private tracking token: {item.ticket.token}
+                  </p>
+                </div>
+              )}
+            </article>
+          ))}
         </section>
       )}
 

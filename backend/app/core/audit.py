@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
@@ -5,21 +6,37 @@ from sqlalchemy.orm import Session
 from app.core.masking import mask_text
 from app.db.models import AuditLog
 
+_AI_AUDIT_REASON_CODES = frozenset({
+    "SAFETY_SIGNAL",
+    "IMMEDIATE_DANGER",
+    "SENSITIVE_MATTER",
+    "CATEGORY_SENSITIVE",
+    "IDENTITY_HIDING",
+    "CATEGORY_UNKNOWN",
+    "CONFIDENCE_MISSING",
+    "CONFIDENCE_INVALID",
+    "CONFIDENCE_BELOW_THRESHOLD",
+    "CRITICAL_PRIORITY",
+    "AUTO_RESOLUTION_DISABLED",
+})
+
 
 def write_ai_audit(
     session: Session,
     action: str,
     confidence: float | None,
-    reasoning: str,
+    reason_codes: Sequence[str],
     *,
     model: str | None = "rules",
     reference_no: str | None = None,
-    complaint_text: str | None = None,
 ) -> AuditLog:
     """Stage an AI_SYSTEM audit entry; the caller owns committing the transaction."""
-    short_reason = mask_text(reasoning.strip())[:120]
-    if complaint_text:
-        short_reason = f"{short_reason} | text: {mask_text(complaint_text)[:120]}"
+    if isinstance(reason_codes, str):
+        raise ValueError("AI audit reasons must be stable policy rule codes.")
+    codes = tuple(dict.fromkeys(reason_codes))
+    if any(code not in _AI_AUDIT_REASON_CODES for code in codes):
+        raise ValueError("AI audit reasons must be stable policy rule codes.")
+    short_reason = f"POLICY_RULES:{','.join(codes) if codes else 'NONE'}"
     entry = AuditLog(
         actor="AI_SYSTEM",
         action=action,

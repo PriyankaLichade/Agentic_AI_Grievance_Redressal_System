@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core import config
 from app.core.masking import mask_text
-from app.db.models import CaseMemoryEmbedding, TextEmbeddingCache
+from app.db.models import CaseMemoryEmbedding, History, TextEmbeddingCache
 
 
 class EmbeddingProvider(Protocol):
@@ -204,6 +204,17 @@ def search_case_memory(
 ) -> list[dict]:
     safe_query = mask_text(complaint_text)
     store = vector_store or SQLiteVectorStore()
+    visible_history_ids = select(History.grievance_id).where(
+        History.sensitive.is_(False),
+        History.identity_hiding.is_(False),
+    )
+    safe_records = session.scalars(
+        select(CaseMemoryEmbedding).where(
+            CaseMemoryEmbedding.category_id == category_id,
+            CaseMemoryEmbedding.source_type == "history",
+            CaseMemoryEmbedding.source_id.in_(visible_history_ids),
+        )
+    ).all()
     fallback = embedder is None
     minimum = (
         config.MEMORY_FALLBACK_MIN_SCORE
@@ -211,20 +222,22 @@ def search_case_memory(
         else config.MEMORY_MIN_SCORE if minimum_score is None else minimum_score
     )
     if fallback:
-        records = session.scalars(
-            select(CaseMemoryEmbedding).where(
-                CaseMemoryEmbedding.category_id == category_id,
-            )
-        ).all()
         scored_records = [
             (record, _keyword_similarity(safe_query, record.masked_text))
-            for record in records
+            for record in safe_records
         ]
     else:
         query_vector = embed_texts_cached(
             session, [safe_query], prefix="query", embedder=embedder
         )[0]
-        scored_records = store.search(session, category_id, query_vector)
+        safe_keys = {
+            (record.source_type, record.source_id) for record in safe_records
+        }
+        scored_records = [
+            (record, score)
+            for record, score in store.search(session, category_id, query_vector)
+            if (record.source_type, record.source_id) in safe_keys
+        ]
 
     matches = []
     for record, vector_score in scored_records:

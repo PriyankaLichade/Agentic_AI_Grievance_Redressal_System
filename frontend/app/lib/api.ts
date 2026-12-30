@@ -6,6 +6,7 @@ export type Draft = {
   status: string;
   original_text: string;
   current_text: string;
+  evidence?: string | null;
   language: string;
   english_text: string | null;
   category_id: string | null;
@@ -21,9 +22,11 @@ export type Draft = {
     category_id: string | null;
     description: string | null;
     location: string | null;
+    evidence?: string | null;
   }>;
   selected_issue_index: number | null;
   confidence: number | null;
+  human_review_required?: boolean;
   safety_flags: string[];
   emergency_number: number | null;
   llm_failed: boolean;
@@ -34,6 +37,8 @@ export type Draft = {
 export type StartDraftResponse = {
   access_token: string;
   draft: Draft;
+  submission_id?: string;
+  drafts?: Array<{ access_token: string; draft: Draft }>;
 };
 
 export type ConfirmResponse = {
@@ -62,7 +67,7 @@ export type OfficerSession = {
   token_type: string;
   expires_at: string;
   username: string;
-  role: "officer" | "supervisor";
+  role: "officer" | "supervisor" | "senior_officer" | "administrator";
 };
 
 export type OfficerCase = {
@@ -79,12 +84,13 @@ export type OfficerCase = {
   sla_expected_days: number | null;
   status: string;
   sensitive: boolean;
+  identity_hiding: boolean;
 };
 
 export type OfficerCaseDetail = {
   reference_no: string;
   status: string;
-  original_text: string;
+  original_text: string | null;
   language: string;
   category_id: string | null;
   sensitive: boolean;
@@ -106,7 +112,7 @@ export type OfficerCaseDetail = {
   }>;
   departments: Array<{ department_id: string; department_name: string }>;
   resolution: {
-    proposal_text: string;
+    proposal_text: string | null;
     citizen_decision: string;
     revision: number;
   } | null;
@@ -197,6 +203,33 @@ export type RecurrenceSignal = {
   incident_count: number;
   acknowledged_by: string | null;
   acknowledged_at: string | null;
+};
+
+export type DepartmentTask = {
+  id: number;
+  department_id: string;
+  title: string;
+  owner: string;
+  status: string;
+  priority: string;
+  due_at: string | null;
+  depends_on_task_id: number | null;
+  completed_at: string | null;
+  can_start: boolean;
+};
+
+export type HotspotAnalysis = {
+  id: number;
+  category_id: string;
+  location: string;
+  incident_count: number;
+  supporting_case_ids: string[];
+  possible_root_causes: string[];
+  confidence: number;
+  uncertainty: string;
+  recommendation: string;
+  period_start: string;
+  period_end: string;
 };
 
 async function request<T>(
@@ -421,6 +454,132 @@ export const api = {
       `/officer/cases/${encodeURIComponent(referenceNo)}/close`,
       { method: "POST" },
       token,
+    ),
+  activePolicy: (token: string) =>
+    request<{ active: boolean; version: string | null; payload: Record<string, unknown> }>(
+      "/admin/policies/active",
+      { method: "GET" },
+      token,
+    ),
+  activatePolicy: (payload: Record<string, unknown>, token: string) =>
+    request<{ version: string; message: string }>(
+      "/admin/policies/activate",
+      { method: "POST", body: JSON.stringify({ payload }) },
+      token,
+    ),
+  policyHistory: (token: string) =>
+    request<{ policies: unknown[]; audit: unknown[] }>(
+      "/admin/policies/history",
+      { method: "GET" },
+      token,
+    ),
+  departmentTasks: (referenceNo: string, token: string) =>
+    request<{ tasks: DepartmentTask[]; transfers: unknown[] }>(
+      `/officer/cases/${encodeURIComponent(referenceNo)}/tasks`,
+      { method: "GET" },
+      token,
+    ),
+  createDepartmentTask: (
+    referenceNo: string,
+    token: string,
+    payload: {
+      department_id: string;
+      title: string;
+      owner: string;
+      due_at: string;
+      depends_on_task_id: number | null;
+      priority: string;
+    },
+  ) =>
+    request<{ task_id: number; status: string }>(
+      `/officer/cases/${encodeURIComponent(referenceNo)}/tasks`,
+      { method: "POST", body: JSON.stringify(payload) },
+      token,
+    ),
+  transferDepartmentTask: (
+    referenceNo: string,
+    taskId: number,
+    token: string,
+    payload: { to_department_id: string; reason: string; progress_made: boolean },
+  ) =>
+    request<{ task_id: number; status: string }>(
+      `/officer/cases/${encodeURIComponent(referenceNo)}/tasks/${taskId}/transfer`,
+      { method: "POST", body: JSON.stringify(payload) },
+      token,
+    ),
+  completeDepartmentTask: (referenceNo: string, taskId: number, token: string) =>
+    request<{ task_id: number; status: string }>(
+      `/officer/cases/${encodeURIComponent(referenceNo)}/tasks/${taskId}/complete`,
+      { method: "POST" },
+      token,
+    ),
+  evidenceHistory: (referenceNo: string, token: string) =>
+    request<{ evidence: unknown[]; comparisons: unknown[] }>(
+      `/officer/cases/${encodeURIComponent(referenceNo)}/evidence`,
+      { method: "GET" },
+      token,
+    ),
+  uploadEvidence: (
+    referenceNo: string,
+    token: string,
+    payload: {
+      evidence_type: string;
+      file_name: string;
+      mime_type: string;
+      payload: string;
+      gps_lat: number | null;
+      gps_lon: number | null;
+      captured_at: string | null;
+    },
+  ) =>
+    request<{ evidence_id: number; assessment: string }>(
+      `/officer/cases/${encodeURIComponent(referenceNo)}/evidence`,
+      { method: "POST", body: JSON.stringify(payload) },
+      token,
+    ),
+  compareEvidence: (
+    referenceNo: string,
+    token: string,
+    payload: { original_evidence_id: number; submitted_evidence_id: number },
+  ) =>
+    request<Record<string, unknown>>(
+      `/officer/cases/${encodeURIComponent(referenceNo)}/evidence/compare`,
+      { method: "POST", body: JSON.stringify(payload) },
+      token,
+    ),
+  hotspots: (token: string) =>
+    request<HotspotAnalysis[]>("/officer/hotspots", { method: "GET" }, token),
+  refreshHotspots: (token: string) =>
+    request<HotspotAnalysis[]>(
+      "/officer/hotspots/analyze",
+      { method: "POST" },
+      token,
+    ),
+  registerPendingSubmission: (
+    idempotencyKey: string,
+    citizenId: string,
+    ownerToken: string,
+    payload: Record<string, unknown>,
+  ) =>
+    request<{ idempotency_key: string; status: string; reference_no: string | null }>(
+      "/intake/pending-submissions",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          idempotency_key: idempotencyKey,
+          citizen_id: citizenId,
+          owner_token: ownerToken,
+          payload,
+        }),
+      },
+    ),
+  retryPendingSubmission: (idempotencyKey: string, ownerToken: string) =>
+    request<{ idempotency_key: string; status: string; reference_no: string | null }>(
+      `/intake/pending-submissions/${encodeURIComponent(idempotencyKey)}/retry`,
+      {
+        method: "POST",
+        body: JSON.stringify({ owner_token: ownerToken }),
+      },
     ),
   retryOutbox: (eventId: number, token: string) =>
     request<{ status: string; attempts: number; last_error: string | null }>(

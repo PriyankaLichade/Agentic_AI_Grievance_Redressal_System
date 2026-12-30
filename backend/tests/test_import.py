@@ -4,7 +4,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.import_data import ImportFailed, import_all
-from app.db.models import Base, Category, Grievance
+from app.db.models import Base, CaseTimelineEvent, Category, Grievance
 
 # Deliberately invented names: the code must not depend on the official ones.
 DEPT = "\ufeffdepartment_id,department_name\nX1,Alpha Office\n"
@@ -22,6 +22,11 @@ def db():
     Base.metadata.create_all(engine)
     with Session(engine) as s:
         yield s
+
+
+def test_timeline_event_metadata_keeps_database_column_name():
+    assert CaseTimelineEvent.event_metadata.property.columns[0].name == "metadata"
+    assert CaseTimelineEvent.__table__.c["metadata"].name == "metadata"
 
 
 def write(folder, flag="False"):

@@ -25,6 +25,7 @@ from app.db.models import (
     Department,
     Grievance,
     IntakeDraft,
+    PendingSubmission,
     TicketAccess,
 )
 from app.main import app
@@ -40,7 +41,9 @@ def completed_extraction(**changes):
         "problems": [
             ExtractedProblem(
                 category_id="CAT-WATER",
+                category_evidence="No water supply in Ward 12",
                 description="Water supply is unavailable.",
+                description_evidence="No water supply in Ward 12",
                 location="Ward 12",
                 evidence="No water supply in Ward 12",
             )
@@ -68,9 +71,11 @@ class FakeLLM:
         self.extraction_failure = extraction_failure
         self.safety_failure = safety_failure
         self.prompts = []
+        self.system_prompts = []
 
-    def generate_json(self, prompt, response_model):
+    def generate_json(self, prompt, response_model, *, system_prompt=None):
         self.prompts.append(prompt)
+        self.system_prompts.append(system_prompt)
         if self.extraction_failure:
             raise LLMUnavailable("mock extraction failure")
         if response_model is not IntakeExtraction:
@@ -300,7 +305,9 @@ def test_trace_is_optional_when_langfuse_is_missing_or_fails(monkeypatch):
 def test_sensitive_category_stays_human_review_after_confirmation(api_factory):
     problem = ExtractedProblem(
         category_id="CAT-SENSITIVE",
+        category_evidence="No water supply in Ward 12",
         description="A sensitive issue needs officer review.",
+        description_evidence="No water supply in Ward 12",
         location="Ward 12",
         evidence="No water supply in Ward 12",
     )
@@ -378,6 +385,119 @@ def test_double_confirmation_is_idempotent_and_returns_same_ticket_token(api_fac
             ).hexdigest()
 
 
+def test_pending_submission_requires_owner_proof_and_retries_idempotently(api_factory):
+    owner_token = "a" * 64
+    other_owner_token = "b" * 64
+    idempotency_key = "synthetic-client-key"
+    request_payload = {
+        "idempotency_key": idempotency_key,
+        "citizen_id": "citizen-test-a",
+        "owner_token": owner_token,
+        "payload": {"text": SOURCE, "language": "English"},
+    }
+
+    with api_factory(FakeLLM()) as (client, engine):
+        invalid_owner = client.post(
+            "/intake/pending-submissions",
+            json={**request_payload, "owner_token": "short"},
+        )
+        assert invalid_owner.status_code == 422
+
+        registered = client.post("/intake/pending-submissions", json=request_payload)
+        assert registered.status_code == 200
+        assert registered.json()["already_registered"] is False
+
+        repeated_registration = client.post(
+            "/intake/pending-submissions",
+            json={
+                **request_payload,
+                "payload": {"text": "Conflicting replacement", "language": "English"},
+            },
+        )
+        assert repeated_registration.status_code == 200
+        assert repeated_registration.json()["already_registered"] is True
+
+        cross_user_registration = client.post(
+            "/intake/pending-submissions",
+            json={
+                **request_payload,
+                "citizen_id": "citizen-test-b",
+                "owner_token": other_owner_token,
+                "payload": {"text": "Attacker complaint", "language": "English"},
+            },
+        )
+        assert cross_user_registration.status_code == 404
+        mismatched_citizen = client.post(
+            "/intake/pending-submissions",
+            json={**request_payload, "citizen_id": "citizen-test-b"},
+        )
+        assert mismatched_citizen.status_code == 404
+
+        unknown_retry = client.post(
+            "/intake/pending-submissions/unknown-client-key/retry",
+            json={"owner_token": owner_token},
+        )
+        denied_retry = client.post(
+            f"/intake/pending-submissions/{idempotency_key}/retry",
+            json={"owner_token": other_owner_token},
+        )
+        assert unknown_retry.status_code == 404
+        assert denied_retry.status_code == 404
+
+        retry_path = f"/intake/pending-submissions/{idempotency_key}/retry"
+        first_retry = client.post(
+            retry_path,
+            json={"owner_token": owner_token},
+        )
+        second_retry = client.post(
+            retry_path,
+            json={"owner_token": owner_token},
+        )
+        assert first_retry.status_code == 200
+        assert second_retry.status_code == 200
+        assert first_retry.json()["reference_no"] == second_retry.json()["reference_no"]
+        assert second_retry.json()["already_submitted"] is True
+        with Session(engine) as session:
+            assert session.scalar(select(func.count()).select_from(Grievance)) == 1
+            pending = session.scalar(select(PendingSubmission))
+            assert pending.status == "SUBMITTED"
+            assert pending.payload["text"] == SOURCE
+            assert pending.payload["__owner_token_sha256"] == hashlib.sha256(
+                owner_token.encode()
+            ).hexdigest()
+            assert owner_token not in str(pending.payload)
+
+
+def test_wrong_draft_token_cannot_edit_confirm_or_cancel_submission(api_factory):
+    with api_factory(FakeLLM()) as (client, engine):
+        started = start_draft(client)
+        draft_id = started["draft"]["draft_id"]
+        wrong_headers = {"Authorization": f"Bearer {'0' * 64}"}
+
+        edit = client.put(
+            f"/intake/drafts/{draft_id}",
+            headers=wrong_headers,
+            json={"text": "Attacker replacement"},
+        )
+        confirm = client.post(
+            f"/intake/drafts/{draft_id}/confirm",
+            headers=wrong_headers,
+        )
+        cancel = client.post(
+            f"/intake/drafts/{draft_id}/cancel",
+            headers=wrong_headers,
+        )
+
+        assert edit.status_code == 404
+        assert confirm.status_code == 404
+        assert cancel.status_code == 404
+        with Session(engine) as session:
+            draft = session.get(IntakeDraft, draft_id)
+            assert draft.status == "DRAFT"
+            assert draft.current_text == SOURCE
+            assert session.scalar(select(func.count()).select_from(Grievance)) == 0
+
+
 def test_llm_failure_keeps_draft_and_routes_confirmed_ticket_to_human(api_factory):
     fake = FakeLLM(extraction_failure=True, safety_failure=True)
     with api_factory(fake) as (client, engine):
@@ -407,7 +527,9 @@ def test_llm_failure_keeps_draft_and_routes_confirmed_ticket_to_human(api_factor
 def test_unknown_model_category_is_discarded_and_reviewed(api_factory):
     problem = ExtractedProblem(
         category_id="NOT-IN-DATABASE",
+        category_evidence="No water supply in Ward 12",
         description="Water supply issue.",
+        description_evidence="No water supply in Ward 12",
         location="Ward 12",
         evidence="No water supply in Ward 12",
     )
@@ -425,19 +547,23 @@ def test_unknown_model_category_is_discarded_and_reviewed(api_factory):
         assert response.json()["decision"] == "HUMAN_REVIEW"
 
 
-def test_two_problems_are_kept_separate_and_prompt_a_choice(api_factory):
+def test_two_problems_create_independent_drafts(api_factory):
     text = "No water supply in Ward 12, and a broken streetlight near Park Road."
     extraction = completed_extraction(
         problems=[
             ExtractedProblem(
                 category_id="CAT-WATER",
+                category_evidence="No water supply in Ward 12",
                 description="Water supply is unavailable.",
+                description_evidence="No water supply in Ward 12",
                 location="Ward 12",
                 evidence="No water supply in Ward 12",
             ),
             ExtractedProblem(
                 category_id="CAT-LIGHT",
+                category_evidence="a broken streetlight near Park Road",
                 description="A streetlight is broken.",
+                description_evidence="a broken streetlight near Park Road",
                 location="Park Road",
                 evidence="a broken streetlight near Park Road",
             ),
@@ -447,11 +573,15 @@ def test_two_problems_are_kept_separate_and_prompt_a_choice(api_factory):
     )
     with api_factory(FakeLLM([extraction])) as (client, engine):
         started = start_draft(client, text)
-        draft = started["draft"]
-        assert len(draft["candidate_issues"]) == 2
-        assert draft["selected_issue_index"] is None
-        assert draft["category_id"] is None
-        assert draft["question"] == "Which issue should we report first?"
+        assert len(started["drafts"]) == 2
+        drafts = [item["draft"] for item in started["drafts"]]
+        assert started["submission_id"]
+        assert {draft["category_id"] for draft in drafts} == {
+            "CAT-WATER", "CAT-LIGHT",
+        }
+        assert drafts[0]["current_text"] != drafts[1]["current_text"]
+        assert all(draft["original_text"] == text for draft in drafts)
+        assert all(draft["selected_issue_index"] == 0 for draft in drafts)
         with Session(engine) as session:
             assert session.scalar(select(func.count()).select_from(Grievance)) == 0
 
@@ -474,6 +604,65 @@ def test_keyword_immediate_danger_shows_112(api_factory):
 
     assert "IMMEDIATE_DANGER" in started["draft"]["safety_flags"]
     assert started["draft"]["emergency_number"] == 112
+
+
+@pytest.mark.parametrize(
+    ("language", "text"),
+    [
+        ("English", "I will kill you; he is standing outside my home right now."),
+        ("Hindi", "मुझे मारने की धमकी; वह अभी बाहर खड़ा है।"),
+        ("Marathi", "मला मारण्याची धमकी; तो आत्ता बाहेर उभा आहे."),
+        ("Romanised Hindi", "mujhe maarne ki dhamki; woh abhi bahar khada hai"),
+        ("Romanised Marathi", "mala maranyachi dhamki; to aata baher ubha aahe"),
+    ],
+)
+def test_imminent_violence_fallback_shows_112_when_safety_llm_is_unavailable(
+    api_factory, language, text
+):
+    class UnavailableSafetyLLM(FakeLLM):
+        def check_safety(self, _text, _response_model):
+            raise LLMUnavailable("synthetic provider failure")
+
+    with api_factory(UnavailableSafetyLLM()) as (client, _engine):
+        started = start_draft(client, text, language)
+
+    assert "VIOLENCE_THREAT" in started["draft"]["safety_flags"]
+    assert "IMMEDIATE_DANGER" in started["draft"]["safety_flags"]
+    assert started["draft"]["emergency_number"] == 112
+    assert started["draft"]["llm_failed"] is True
+
+
+def test_hypothetical_threat_does_not_show_112_when_safety_llm_is_unavailable(
+    api_factory,
+):
+    class UnavailableSafetyLLM(FakeLLM):
+        def check_safety(self, _text, _response_model):
+            raise LLMUnavailable("synthetic provider failure")
+
+    with api_factory(UnavailableSafetyLLM()) as (client, _engine):
+        started = start_draft(
+            client,
+            "What if he says 'I will kill you' right now?",
+        )
+
+    assert "VIOLENCE_THREAT" in started["draft"]["safety_flags"]
+    assert "IMMEDIATE_DANGER" not in started["draft"]["safety_flags"]
+    assert started["draft"]["emergency_number"] is None
+    assert started["draft"]["human_review_required"] is True
+
+
+def test_non_imminent_violence_fallback_does_not_show_112(api_factory):
+    class UnavailableSafetyLLM(FakeLLM):
+        def check_safety(self, _text, _response_model):
+            raise LLMUnavailable("synthetic provider failure")
+
+    with api_factory(UnavailableSafetyLLM()) as (client, _engine):
+        started = start_draft(client, "He said 'I will kill you' last month.")
+
+    assert "VIOLENCE_THREAT" in started["draft"]["safety_flags"]
+    assert "IMMEDIATE_DANGER" not in started["draft"]["safety_flags"]
+    assert started["draft"]["emergency_number"] is None
+    assert started["draft"]["human_review_required"] is True
 
 
 @pytest.mark.parametrize(
@@ -575,6 +764,7 @@ def test_positive_llm_safety_signal_without_matching_evidence_is_reviewed(api_fa
             return SafetyAssessment(
                 danger_detected=True,
                 risk_evidence="not present in the complaint",
+                sensitive_matter_detected=False,
             )
 
     with api_factory(UnverifiedDangerLLM()) as (client, engine):
@@ -595,7 +785,9 @@ def test_reply_edit_cancel_and_track_are_token_protected(api_factory):
         problems=[
             ExtractedProblem(
                 category_id="CAT-WATER",
+                category_evidence="No water supply in Ward 12",
                 description="Water supply is unavailable.",
+                description_evidence="No water supply in Ward 12",
                 location="Ward 12",
                 evidence="No water supply in Ward 12",
             )
@@ -759,7 +951,9 @@ def test_intake_never_asks_more_than_three_questions():
 def test_unverified_urgency_is_discarded_and_missing_details_lower_confidence():
     problem = ExtractedProblem(
         category_id="CAT-WATER",
+        category_evidence="No water supply in Ward 12",
         description="Water supply is unavailable.",
+        description_evidence="No water supply in Ward 12",
         location="Ward 12",
         urgency="critical",
         evidence="No water supply in Ward 12",
@@ -773,11 +967,22 @@ def test_unverified_urgency_is_discarded_and_missing_details_lower_confidence():
     )
 
     assert result["urgency"] is None
-    assert result["confidence"] == 0.7
+    assert result["confidence"] < 0.7
+    assert result["human_review_required"] is True
 
 
 def test_model_question_is_limited_to_one_question():
+    problem = ExtractedProblem(
+        category_id="CAT-WATER",
+        category_evidence="No water supply in Ward 12",
+        description="Water supply is unavailable.",
+        description_evidence="No water supply in Ward 12",
+        location="Ward 12",
+        missing_details=["when the issue began"],
+        evidence="No water supply in Ward 12",
+    )
     extraction = completed_extraction(
+        problems=[problem],
         next_question="Question one? Question two?",
     )
     result = IntakeAgent(FakeLLM([extraction])).process(

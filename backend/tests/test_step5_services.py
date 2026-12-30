@@ -1,3 +1,4 @@
+import hashlib
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -88,6 +89,17 @@ def test_history_reindex_masks_pii_and_never_indexes_sensitive_cases(db):
             identity_hiding=True,
             data={"resolution_text": "Restricted"},
         ),
+        History(
+            grievance_id="HIST-IDENTITY",
+            complaint_text="Identity-hidden water complaint",
+            category_id="CAT",
+            submission_date=today - timedelta(days=3),
+            resolution_date=today,
+            status="RESOLVED",
+            sensitive=False,
+            identity_hiding=True,
+            data={"resolution_text": "Identity-hidden resolution"},
+        ),
     ])
     db.commit()
 
@@ -110,9 +122,125 @@ def test_history_reindex_masks_pii_and_never_indexes_sensitive_cases(db):
     assert "9876543210" not in stored.masked_text
     assert "[REDACTED_PHONE]" in stored.masked_text
     assert "HIST-SECRET" not in str(result)
+    assert "HIST-IDENTITY" not in str(result)
+    assert db.scalar(
+        select(CaseMemoryEmbedding).where(
+            CaseMemoryEmbedding.source_id == "HIST-IDENTITY"
+        )
+    ) is None
+
+
+def test_memory_embeddings_and_results_mask_names_and_residential_addresses(db):
+    class RecordingEmbedder(FakeEmbedder):
+        def __init__(self):
+            self.passages = []
+            self.queries = []
+
+        def embed_query(self, text):
+            self.queries.append(text)
+            return super().embed_query(text)
+
+        def embed_passages(self, texts):
+            self.passages.extend(texts)
+            return super().embed_passages(texts)
+
+    today = date.today()
+    embedder = RecordingEmbedder()
+    complaint = (
+        "Water outage in Ward 9. My name is Priya Sharma; "
+        "my home address is 42 Cedar Road. Call 9876543210."
+    )
+    db.add(History(
+        grievance_id="HIST-PII",
+        complaint_text=complaint,
+        category_id="CAT",
+        submission_date=today - timedelta(days=2),
+        resolution_date=today,
+        status="RESOLVED",
+        sensitive=False,
+        identity_hiding=False,
+        data={
+            "resolution_text": (
+                "Repair completed for my home address at 42 Cedar Road; "
+                "email priya@example.org; call 9876543210."
+            ),
+            "citizen_feedback": "My name is Priya Sharma; thank you.",
+        },
+    ))
+    db.commit()
+
+    reindex_history(db, embedder)
+    result = search_case_memory(
+        db,
+        complaint,
+        "CAT",
+        embedder=FakeEmbedder(),
+        minimum_score=0.1,
+    )
+
+    assert len(result) == 1
+    stored = db.scalar(
+        select(CaseMemoryEmbedding).where(
+            CaseMemoryEmbedding.source_id == "HIST-PII"
+        )
+    )
+    assert stored is not None
+    assert all(
+        sensitive_value not in stored.masked_text
+        for sensitive_value in ("Priya Sharma", "42 Cedar Road", "9876543210")
+    )
+    assert "Ward 9" in stored.masked_text
+    assert "[REDACTED_NAME]" in stored.masked_text
+    assert "[REDACTED_ADDRESS]" in stored.masked_text
+    assert "Priya Sharma" not in stored.feedback
+    assert "42 Cedar Road" not in stored.resolution_text
+    assert "9876543210" not in stored.resolution_text
+    assert all(
+        sensitive_value not in " ".join(embedder.passages)
+        for sensitive_value in ("Priya Sharma", "42 Cedar Road", "9876543210")
+    )
+    assert all(
+        sensitive_value not in " ".join(embedder.queries)
+        for sensitive_value in ("Priya Sharma", "42 Cedar Road", "9876543210")
+    )
+    assert all(
+        sensitive_value not in str(result)
+        for sensitive_value in (
+            "Priya Sharma",
+            "42 Cedar Road",
+            "9876543210",
+            "priya@example.org",
+        )
+    )
 
 
 def test_case_memory_returns_top_five_and_no_match_below_threshold(db):
+    today = date.today()
+    db.add_all([
+        History(
+            grievance_id=f"HIST-{index}",
+            complaint_text="Water supply outage in Ward 9",
+            category_id="CAT",
+            submission_date=today - timedelta(days=3),
+            resolution_date=today,
+            status="RESOLVED",
+            sensitive=False,
+            identity_hiding=False,
+            data={},
+        )
+        for index in range(6)
+    ])
+    db.add(History(
+        grievance_id="HIST-HIDDEN",
+        complaint_text="Water supply outage in Ward 9",
+        category_id="CAT",
+        submission_date=today - timedelta(days=3),
+        resolution_date=today,
+        status="RESOLVED",
+        sensitive=False,
+        identity_hiding=True,
+        data={},
+    ))
     db.add_all([
         CaseMemoryEmbedding(
             source_type="history",
@@ -126,6 +254,16 @@ def test_case_memory_returns_top_five_and_no_match_below_threshold(db):
         )
         for index in range(6)
     ])
+    db.add(CaseMemoryEmbedding(
+        source_type="history",
+        source_id="HIST-HIDDEN",
+        category_id="CAT",
+        masked_text="Water supply outage in Ward 9",
+        embedding=[1.0, 0.0],
+        resolution_text="Identity-hidden resolution.",
+        days_taken=2,
+        feedback="Identity-hidden feedback.",
+    ))
     db.commit()
 
     matches = search_case_memory(
@@ -143,13 +281,35 @@ def test_case_memory_returns_top_five_and_no_match_below_threshold(db):
         embedder=FakeEmbedder(),
         minimum_score=0.95,
     )
+    fallback_matches = search_case_memory(
+        db,
+        "Water supply outage in Ward 9",
+        "CAT",
+        embedder=None,
+        limit=10,
+        minimum_score=0.5,
+    )
 
     assert len(matches) == 5
+    assert all(match["case_id"] != "HIST-HIDDEN" for match in matches)
+    assert all(match["case_id"] != "HIST-HIDDEN" for match in fallback_matches)
     assert matches[0]["why_matched"].startswith("Same category")
     assert weak_matches == []
 
 
 def test_case_memory_lexical_fallback_is_explicit_and_returns_suggestions(db):
+    today = date.today()
+    db.add(History(
+        grievance_id="HIST-FALLBACK",
+        complaint_text="Water service is unavailable in Ward 9",
+        category_id="CAT",
+        submission_date=today - timedelta(days=2),
+        resolution_date=today,
+        status="RESOLVED",
+        sensitive=False,
+        identity_hiding=False,
+        data={},
+    ))
     db.add(CaseMemoryEmbedding(
         source_type="history",
         source_id="HIST-FALLBACK",
@@ -232,9 +392,45 @@ def test_model_change_reindexes_history_and_updates_model_metadata(db):
 
     state = db.get(MemoryIndexState, 1)
     vector = db.scalar(select(CaseMemoryEmbedding)).embedding
-    assert state.model_name == "test/changed-e5"
+    assert state.model_name == "test/changed-e5|pii-mask-v3"
     assert vector == [0.0, 1.0]
     assert ensure_history_index_current(db, second_model) is False
+
+
+def test_masking_policy_change_invalidates_existing_history_index(db):
+    today = date.today()
+    legacy_text = "Water outage; call 9876543210"
+    legacy_hash = hashlib.sha256(legacy_text.encode("utf-8")).hexdigest()
+    db.add(History(
+        grievance_id="HIST-MASK-VERSION",
+        complaint_text=legacy_text,
+        category_id="CAT",
+        submission_date=today - timedelta(days=2),
+        resolution_date=today,
+        status="RESOLVED",
+        sensitive=False,
+        identity_hiding=False,
+        data={},
+    ))
+    db.add(MemoryIndexState(id=1, model_name="test/fake-e5"))
+    db.add(TextEmbeddingCache(
+        model_name="test/fake-e5",
+        prefix="query",
+        text_hash=legacy_hash,
+        embedding=[1.0, 0.0],
+    ))
+    db.commit()
+
+    assert ensure_history_index_current(db, FakeEmbedder()) is True
+    state = db.get(MemoryIndexState, 1)
+    assert state.model_name == "test/fake-e5|pii-mask-v3"
+    assert db.scalar(
+        select(TextEmbeddingCache).where(
+            TextEmbeddingCache.text_hash == legacy_hash
+        )
+    ) is None
+    stored = db.scalar(select(CaseMemoryEmbedding))
+    assert "[REDACTED_PHONE]" in stored.masked_text
 
 
 def test_sla_monitor_uses_p80_elapsed_time_load_and_one_alert_per_stage(db):
